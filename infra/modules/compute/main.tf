@@ -7,6 +7,47 @@ locals {
   worker_repo_url = var.create_ecr_repos ? aws_ecr_repository.worker[0].repository_url : var.worker_image_url
 }
 
+data "aws_region" "current" {}
+
+# Log group names are account+region unique (same class of collision as the IAM
+# role / namespace names), so the cluster name is baked in to keep cost and prod apart.
+resource "aws_cloudwatch_log_group" "broker" {
+  name              = "/ecs/${var.cluster_name}/broker"
+  retention_in_days = 7
+}
+
+resource "aws_cloudwatch_log_group" "worker" {
+  name              = "/ecs/${var.cluster_name}/worker"
+  retention_in_days = 7
+}
+
+# Each attempt ends as acked, failed, or lease-expired; Day 13's alarm divides these
+# via metric math. The log line format ("event=<name>,") is a contract with the broker's
+# logEvent(); the trailing comma stops one event name matching as a prefix of another.
+# Namespace includes cluster_name so cost and prod never write into the same metrics.
+locals {
+  attempt_outcome_filters = {
+    JobsAcked     = "event=job_acked,"
+    JobsFailed    = "event=job_failed,"
+    LeasesExpired = "event=lease_expired,"
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "attempt_outcome" {
+  for_each = local.attempt_outcome_filters
+
+  name           = "${var.cluster_name}-${each.key}"
+  pattern        = "\"${each.value}\""
+  log_group_name = aws_cloudwatch_log_group.broker.name
+
+  metric_transformation {
+    name          = each.key
+    namespace     = "Aegis/${var.cluster_name}"
+    value         = "1"
+    default_value = "0"
+  }
+}
+
 resource "aws_ecs_cluster" "main" {
   name = var.cluster_name
 
@@ -61,6 +102,15 @@ resource "aws_ecs_task_definition" "broker" {
       name  = "app"
       image = "${local.broker_repo_url}:latest"
 
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.broker.name
+          "awslogs-region"        = data.aws_region.current.region
+          "awslogs-stream-prefix" = "broker"
+        }
+      }
+
       portMappings = [
         {
           name          = "broker"
@@ -98,6 +148,15 @@ resource "aws_ecs_task_definition" "worker" {
     {
       name  = "app"
       image = "${local.worker_repo_url}:latest"
+
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.worker.name
+          "awslogs-region"        = data.aws_region.current.region
+          "awslogs-stream-prefix" = "worker"
+        }
+      }
 
       environment = [
         {

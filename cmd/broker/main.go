@@ -399,24 +399,12 @@ func (s *Server) handleFail(w http.ResponseWriter, r *http.Request) {
 	// Record failure
 	job.Attempts++
 
-	logEvent("job_failed", map[string]interface{}{
-		"job_id":    job.ID,
-		"worker_id": req.WorkerID,
-		"lease_id":  req.LeaseID,
-		"attempts":  job.Attempts,
-	})
-
 	// Too many tries => DEAD (DLQ behavior)
 	if job.Attempts >= job.MaxTries {
 		job.State = models.StateDead
 		job.LeaseOwner = ""
 		job.LeaseExpiresAt = 0
 		job.NextAvailableAt = 0
-
-		logEvent("job_dead", map[string]interface{}{
-			"job_id":   job.ID,
-			"attempts": job.Attempts,
-		})
 
 	} else {
 
@@ -427,12 +415,6 @@ func (s *Server) handleFail(w http.ResponseWriter, r *http.Request) {
 		job.LeaseOwner = ""
 		job.LeaseExpiresAt = 0
 		job.NextAvailableAt = now + delay
-
-		logEvent("job_retry_scheduled", map[string]interface{}{
-			"job_id":            job.ID,
-			"attempts":          job.Attempts,
-			"next_available_at": job.NextAvailableAt,
-		})
 	}
 	_, err = tx.Exec(`
 		Update Jobs SET state=$1, lease_owner=$2,
@@ -452,6 +434,28 @@ func (s *Server) handleFail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jobsFailedMetric.Inc()
+
+	// Logged only after the commit: the CloudWatch metric filters count these lines,
+	// so a line must mean the state change really happened.
+	logEvent("job_failed", map[string]interface{}{
+		"job_id":    job.ID,
+		"worker_id": req.WorkerID,
+		"lease_id":  req.LeaseID,
+		"attempts":  job.Attempts,
+	})
+
+	if job.State == models.StateDead {
+		logEvent("job_dead", map[string]interface{}{
+			"job_id":   job.ID,
+			"attempts": job.Attempts,
+		})
+	} else {
+		logEvent("job_retry_scheduled", map[string]interface{}{
+			"job_id":            job.ID,
+			"attempts":          job.Attempts,
+			"next_available_at": job.NextAvailableAt,
+		})
+	}
 
 	w.WriteHeader(http.StatusOK)
 
@@ -648,8 +652,12 @@ func requireAuth(token string, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func logEvent(event string, fields map[string]any) { //formats logs so that its space seperated and always starts with what event happened
-	msg := fmt.Sprintf("event=%s", event)
+// logEvent writes "event=<name>, k=v k=v ...". The comma after the event name is
+// written unconditionally: the CloudWatch metric filters in infra/modules/compute
+// match on "event=<name>," so the comma is what stops job_failed from also matching
+// job_failed_permanently. Don't make it depend on whether fields exist.
+func logEvent(event string, fields map[string]any) {
+	msg := fmt.Sprintf("event=%s,", event)
 	for k, v := range fields {
 		msg += fmt.Sprintf(" %s=%v", k, v)
 	}
