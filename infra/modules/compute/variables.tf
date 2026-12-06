@@ -44,3 +44,25 @@ variable "worker_image_url" {
   type    = string
   default = ""
 }
+
+# Alarm tuning. Exposed as variables because the worker's behaviour (and so the
+# attempt volume) is expected to change.
+variable "alarm_period_seconds" {
+  type    = number
+  default = 60
+
+  validation {
+    condition     = var.alarm_period_seconds >= 60 && var.alarm_period_seconds % 60 == 0
+    error_message = "alarm_period_seconds must be a multiple of 60 (log-derived metrics are standard resolution)."
+  }
+}
+
+variable "alarm_min_attempts" {
+  type    = number
+  default = 20
+
+  validation {
+    condition     = var.alarm_min_attempts >= 1
+    error_message = "alarm_min_attempts must be at least 1, otherwise the error rate can divide by zero."
+  }
+}

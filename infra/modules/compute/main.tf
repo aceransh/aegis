@@ -48,6 +48,57 @@ resource "aws_cloudwatch_log_metric_filter" "attempt_outcome" {
   }
 }
 
+# Fires when more than 5% of attempts end badly (failed or lease expired) in 2 of
+# the last 3 periods. Assumes at least 3 workers (about 60 attempts/min when the
+# queue has work) so a 60s period comfortably clears alarm_min_attempts.
+# Blind spots: if volume drops below alarm_min_attempts (very slow attempts, little
+# traffic, dead broker) this reads as healthy. That needs a separate queue-age alarm.
+locals {
+  # metric_query id => metric name (ids must start with a lowercase letter)
+  alarm_inputs = {
+    acked   = "JobsAcked"
+    failed  = "JobsFailed"
+    expired = "LeasesExpired"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "attempt_error_rate" {
+  alarm_name        = "${var.cluster_name}-attempt-error-rate"
+  alarm_description = "More than 5% of job attempts failed or expired"
+
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 0.05
+  evaluation_periods  = 3
+  datapoints_to_alarm = 2
+  treat_missing_data  = "notBreaching"
+
+  dynamic "metric_query" {
+    for_each = local.alarm_inputs
+    content {
+      id = metric_query.key
+
+      metric {
+        namespace   = aws_cloudwatch_log_metric_filter.attempt_outcome[metric_query.value].metric_transformation[0].namespace
+        metric_name = aws_cloudwatch_log_metric_filter.attempt_outcome[metric_query.value].metric_transformation[0].name
+        period      = var.alarm_period_seconds
+        stat        = "Sum"
+      }
+    }
+  }
+
+  metric_query {
+    id         = "total"
+    expression = "FILL(acked, 0) + FILL(failed, 0) + FILL(expired, 0)"
+  }
+
+  metric_query {
+    id          = "error_rate"
+    label       = "Attempt error rate"
+    expression  = "IF(total >= ${var.alarm_min_attempts}, (FILL(failed, 0) + FILL(expired, 0)) / total, 0)"
+    return_data = true
+  }
+}
+
 resource "aws_ecs_cluster" "main" {
   name = var.cluster_name
 
