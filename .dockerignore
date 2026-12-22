@@ -1,0 +1,8 @@
+# Allowlist: ignore everything, then let back in only what the Go build needs.
+# This keeps tfvars, Terraform state, .env and .git out of the image build, including
+# secret files added later. A new top-level Go folder must be listed here.
+*
+!go.mod
+!go.sum
+!cmd
+!internal

@@ -20,6 +20,14 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
+# The agent asks GitHub for the diff of the deployed SHA, so GitHub must have it.
+# Fetch first: the check below only knows what this clone last saw of the remote.
+git fetch --quiet --prune
+if [ -z "$(git branch -r --contains HEAD)" ]; then
+  echo "Refusing to build: $(git rev-parse --short HEAD) isn't on GitHub yet. Run git push first." >&2
+  exit 1
+fi
+
 TAG="$(git rev-parse --short HEAD)"
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 REGISTRY="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com"
