@@ -40,6 +40,7 @@ module "agent" {
   source       = "../../modules/agent"
   cluster_name = "cost"
   alarm_arn    = module.compute.alarm_arn
+  github_repo  = "aceransh/aegis"
 }
 
 module "database" {

@@ -9,6 +9,8 @@ Slack calls, so the handler must never raise on an unexpected event shape.
 """
 import json
 
+from changes import gather
+
 
 def handler(event, context):
     if not isinstance(event, dict):
@@ -28,4 +30,18 @@ def handler(event, context):
         f"event=alarm_received, alarm_name={alarm.get('alarmName')} "
         f"new_state={state.get('value')} previous_state={previous.get('value')} "
         f"reason={state.get('reason')}"
+    )
+
+    try:
+        changes = gather(context)
+    except Exception as error:
+        # Never raise (see above). Log only the type and HTTP code: some error
+        # messages echo request headers, which would put the token in the log.
+        print(f"event=changes_failed, error={type(error).__name__} code={getattr(error, 'code', None)}")
+        return
+
+    print(
+        f"event=changes_found, status={changes['status']} current={changes['current']} "
+        f"previous={changes['previous']} commits={len(changes['commits'])} "
+        f"files={json.dumps([f['filename'] for f in changes['files']])}"
     )

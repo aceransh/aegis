@@ -25,12 +25,50 @@ resource "aws_iam_role_policy_attachment" "incident_agent_logs" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
-# Zips just the handler (sample_event.json is for local testing, not for shipping).
-# Switch to source_dir once the agent grows beyond one file.
+data "aws_region" "current" {}
+
+locals {
+  account_region = "${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}"
+  # Created by hand (aws ssm put-parameter) so the token never enters Terraform state.
+  github_token_param = "/aegis/${var.cluster_name}/github-token"
+}
+
+# Read-only access to exactly what changes.py looks up. Decrypting the parameter needs
+# no KMS statement because it uses the AWS-managed SSM key.
+resource "aws_iam_role_policy" "incident_agent_read" {
+  name = "read-deploy-info"
+  role = aws_iam_role.incident_agent.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "arn:aws:ssm:${local.account_region}:parameter${local.github_token_param}"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "ecs:DescribeServices"
+        Resource = "arn:aws:ecs:${local.account_region}:service/${var.cluster_name}/${var.watched_service}"
+      },
+      {
+        # This action can't be scoped to one resource, so it can read every task
+        # definition, including plaintext env vars. Known limitation.
+        Effect   = "Allow"
+        Action   = "ecs:DescribeTaskDefinition"
+        Resource = "*"
+      },
+    ]
+  })
+}
+
+# Zips the agent's code, leaving out local-only files.
 # Written under the environment's .terraform/ folder, which is already gitignored.
 data "archive_file" "incident_agent" {
   type        = "zip"
-  source_file = "${path.module}/../../../lambda/incident_agent/handler.py"
+  source_dir  = "${path.module}/../../../lambda/incident_agent"
+  excludes    = ["sample_event.json", "test_changes.py", "__pycache__"]
   output_path = "${path.root}/.terraform/incident_agent.zip"
 }
 
@@ -52,6 +90,16 @@ resource "aws_lambda_function" "incident_agent" {
   role          = aws_iam_role.incident_agent.arn
   runtime       = "python3.13"
   handler       = "handler.handler" # <file name without .py>.<function name>
+  timeout       = 30                # default is 3s, too short for calls to AWS and GitHub
+
+  environment {
+    variables = {
+      CLUSTER_NAME       = var.cluster_name
+      SERVICE_NAME       = var.watched_service
+      GITHUB_REPO        = var.github_repo
+      GITHUB_TOKEN_PARAM = local.github_token_param
+    }
+  }
 
   filename         = data.archive_file.incident_agent.output_path
   source_code_hash = data.archive_file.incident_agent.output_base64sha256
@@ -61,6 +109,7 @@ resource "aws_lambda_function" "incident_agent" {
   # write logs, or before its log group exists for Lambda to auto-create instead.
   depends_on = [
     aws_iam_role_policy_attachment.incident_agent_logs,
+    aws_iam_role_policy.incident_agent_read,
     aws_cloudwatch_log_group.incident_agent,
   ]
 }
