@@ -45,6 +45,13 @@ variable "worker_image_url" {
   default = ""
 }
 
+# What to notify when the error-rate alarm enters ALARM. Empty means the alarm
+# changes state but tells nobody.
+variable "alarm_action_arns" {
+  type    = list(string)
+  default = []
+}
+
 # Alarm tuning. Exposed as variables because the worker's behaviour (and so the
 # attempt volume) is expected to change.
 variable "alarm_period_seconds" {

@@ -28,6 +28,13 @@ module "compute" {
   compute_security_group_id = module.networking.compute_security_group_id
   db_dsn                    = local.db_dsn
   auth_token                = var.auth_token
+  alarm_action_arns         = [module.agent.function_arn]
+}
+
+module "agent" {
+  source       = "../../modules/agent"
+  cluster_name = "cost"
+  alarm_arn    = module.compute.alarm_arn
 }
 
 module "database" {

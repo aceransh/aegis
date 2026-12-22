@@ -72,6 +72,9 @@ resource "aws_cloudwatch_metric_alarm" "attempt_error_rate" {
   datapoints_to_alarm = 2
   treat_missing_data  = "notBreaching"
 
+  # ALARM only, no ok_actions: recovering shouldn't start an incident investigation.
+  alarm_actions = var.alarm_action_arns
+
   dynamic "metric_query" {
     for_each = local.alarm_inputs
     content {
