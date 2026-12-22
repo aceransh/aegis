@@ -13,6 +13,10 @@ variable "auth_token" {
   type      = string
 }
 
+variable "image_tag" {
+  type = string
+}
+
 locals {
   db_dsn = "host=${module.database.db_address} port=${module.database.db_port} user=${var.username} password=${var.password} dbname=${module.database.db_name} sslmode=require"
 }
@@ -29,6 +33,7 @@ module "compute" {
   db_dsn                    = local.db_dsn
   auth_token                = var.auth_token
   alarm_action_arns         = [module.agent.function_arn]
+  image_tag                 = var.image_tag
 }
 
 module "agent" {

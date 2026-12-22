@@ -45,6 +45,10 @@ variable "worker_image_url" {
   default = ""
 }
 
+variable "image_tag" {
+  type = string
+}
+
 # What to notify when the error-rate alarm enters ALARM. Empty means the alarm
 # changes state but tells nobody.
 variable "alarm_action_arns" {

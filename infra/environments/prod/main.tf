@@ -13,6 +13,11 @@ variable "auth_token" {
   type      = string
 }
 
+variable "image_tag" {
+  description = "Commit SHA tag of the broker and worker images to deploy"
+  type        = string
+}
+
 locals {
   db_dsn = "host=${module.database.db_address} port=${module.database.db_port} user=${var.username} password=${var.password} dbname=${module.database.db_name} sslmode=require"
 }
@@ -40,6 +45,7 @@ module "compute" {
   broker_image_url          = data.aws_ecr_repository.broker.repository_url
   worker_image_url          = data.aws_ecr_repository.worker.repository_url
   auth_token                = var.auth_token
+  image_tag                 = var.image_tag
 }
 
 module "database" {

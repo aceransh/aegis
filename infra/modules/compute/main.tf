@@ -154,7 +154,7 @@ resource "aws_ecs_task_definition" "broker" {
   container_definitions = jsonencode([
     {
       name  = "app"
-      image = "${local.broker_repo_url}:latest"
+      image = "${local.broker_repo_url}:${var.image_tag}"
 
       logConfiguration = {
         logDriver = "awslogs"
@@ -201,7 +201,7 @@ resource "aws_ecs_task_definition" "worker" {
   container_definitions = jsonencode([
     {
       name  = "app"
-      image = "${local.worker_repo_url}:latest"
+      image = "${local.worker_repo_url}:${var.image_tag}"
 
       logConfiguration = {
         logDriver = "awslogs"
@@ -284,9 +284,10 @@ resource "aws_ecs_service" "worker" {
 }
 
 resource "aws_ecr_repository" "broker" {
-  count        = var.create_ecr_repos ? 1 : 0
-  name         = "broker"
-  force_delete = true
+  count                = var.create_ecr_repos ? 1 : 0
+  name                 = "broker"
+  force_delete         = true
+  image_tag_mutability = "IMMUTABLE"
 
   image_scanning_configuration {
     scan_on_push = true
@@ -294,9 +295,10 @@ resource "aws_ecr_repository" "broker" {
 }
 
 resource "aws_ecr_repository" "worker" {
-  count        = var.create_ecr_repos ? 1 : 0
-  name         = "worker"
-  force_delete = true
+  count                = var.create_ecr_repos ? 1 : 0
+  name                 = "worker"
+  force_delete         = true
+  image_tag_mutability = "IMMUTABLE"
 
   image_scanning_configuration {
     scan_on_push = true
