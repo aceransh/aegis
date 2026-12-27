@@ -63,12 +63,38 @@ resource "aws_iam_role_policy" "incident_agent_read" {
   })
 }
 
+locals {
+  # A "us." inference profile may run the request in any of these regions, so access is
+  # needed to the profile and to the underlying model in each of them.
+  bedrock_regions    = ["us-east-1", "us-east-2", "us-west-2"]
+  bedrock_base_model = replace(var.bedrock_model_id, "/^us\\./", "")
+}
+
+resource "aws_iam_role_policy" "incident_agent_bedrock" {
+  name = "invoke-model"
+  role = aws_iam_role.incident_agent.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = "bedrock:InvokeModel" # also what the Converse API requires
+        Resource = concat(
+          ["arn:aws:bedrock:${local.account_region}:inference-profile/${var.bedrock_model_id}"],
+          [for r in local.bedrock_regions : "arn:aws:bedrock:${r}::foundation-model/${local.bedrock_base_model}"],
+        )
+      },
+    ]
+  })
+}
+
 # Zips the agent's code, leaving out local-only files.
 # Written under the environment's .terraform/ folder, which is already gitignored.
 data "archive_file" "incident_agent" {
   type        = "zip"
   source_dir  = "${path.module}/../../../lambda/incident_agent"
-  excludes    = ["sample_event.json", "test_changes.py", "__pycache__"]
+  excludes    = ["sample_event.json", "test_changes.py", "test_analyze.py", "__pycache__"]
   output_path = "${path.root}/.terraform/incident_agent.zip"
 }
 
@@ -90,7 +116,8 @@ resource "aws_lambda_function" "incident_agent" {
   role          = aws_iam_role.incident_agent.arn
   runtime       = "python3.13"
   handler       = "handler.handler" # <file name without .py>.<function name>
-  timeout       = 30                # default is 3s, too short for calls to AWS and GitHub
+  timeout       = 60                # covers the AWS lookups, GitHub and the model call
+  memory_size   = 512               # CPU scales with memory; the lookups took ~8s at 128
 
   environment {
     variables = {
@@ -98,6 +125,7 @@ resource "aws_lambda_function" "incident_agent" {
       SERVICE_NAME       = var.watched_service
       GITHUB_REPO        = var.github_repo
       GITHUB_TOKEN_PARAM = local.github_token_param
+      BEDROCK_MODEL_ID   = var.bedrock_model_id
     }
   }
 
@@ -110,6 +138,7 @@ resource "aws_lambda_function" "incident_agent" {
   depends_on = [
     aws_iam_role_policy_attachment.incident_agent_logs,
     aws_iam_role_policy.incident_agent_read,
+    aws_iam_role_policy.incident_agent_bedrock,
     aws_cloudwatch_log_group.incident_agent,
   ]
 }

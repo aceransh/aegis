@@ -1,14 +1,16 @@
 """Entry point for the incident agent: invoked by the cost/prod error-rate alarm.
 
-Day 13 scaffold: receives the alarm event and logs it. Later days add the GitHub
-diff, the Bedrock root-cause analysis and the Slack post.
+It finds what changed between deployed versions (changes.py) and asks a model on
+Bedrock whether that change explains the alarm (analyze.py). The Slack post comes next.
 
 CloudWatch invokes this asynchronously, so the return value is ignored. Raising an
 exception makes Lambda retry the invocation, which later would repeat the Bedrock and
 Slack calls, so the handler must never raise on an unexpected event shape.
 """
 import json
+import os
 
+from analyze import run_analysis
 from changes import gather
 
 
@@ -44,4 +46,33 @@ def handler(event, context):
         f"event=changes_found, status={changes['status']} current={changes['current']} "
         f"previous={changes['previous']} commits={len(changes['commits'])} "
         f"files={json.dumps([f['filename'] for f in changes['files']])}"
+    )
+
+    if changes["status"] != "ok":
+        print(f"event=analysis_skipped, reason={changes['status']}")
+        return
+
+    configuration = alarm.get("configuration") or {}
+    symptom = configuration.get("description") or "Job error rate is too high"
+    try:
+        model_id = os.environ["BEDROCK_MODEL_ID"]
+        analysis = run_analysis(context, model_id, symptom, changes)
+    except Exception as error:
+        # Unlike the GitHub path, no secret of ours goes into this request, and AWS's
+        # message is what says how to fix it.
+        detail = (getattr(error, "response", None) or {}).get("Error", {})
+        print(
+            f"event=analysis_failed, error={type(error).__name__} code={detail.get('Code')} "
+            f"message={json.dumps(detail.get('Message'))}"
+        )
+        return
+
+    # json.dumps keeps the multi-line answer on one log line. The verdict and rollback
+    # are the checked ones; `answer` is what the model actually said.
+    report = analysis["report"]
+    print(
+        f"event=analysis_done, verdict={report['verdict']} rollback={report['rollback']} "
+        f"rejected={report['rejected']} model={model_id} stop_reason={analysis['stop_reason']} "
+        f"input_tokens={analysis['input_tokens']} output_tokens={analysis['output_tokens']} "
+        f"answer={json.dumps(analysis['text'])}"
     )

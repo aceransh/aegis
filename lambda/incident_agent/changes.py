@@ -71,9 +71,12 @@ def find_changes(ecs, get_token, cluster, service, repo, remaining_seconds, fetc
 
     budget = MAX_PATCH_CHARS
     for item in compare.get("files", []):
-        patch = item.get("patch", "")[:budget]
+        full = item.get("patch", "")
+        patch = full[:budget]
         budget -= len(patch)
-        result["files"].append({"filename": item["filename"], "patch": patch})
+        result["files"].append(
+            {"filename": item["filename"], "patch": patch, "complete": patch == full}
+        )
     result["commits"] = [
         {"sha": c["sha"][:7], "message": c["commit"]["message"]} for c in compare.get("commits", [])
     ]
