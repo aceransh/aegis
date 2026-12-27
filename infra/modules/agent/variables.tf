@@ -17,7 +17,7 @@ variable "watched_service" {
 variable "bedrock_model_id" {
   description = "Inference profile ID of the model that analyses the diff"
   type        = string
-  default     = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+  default     = "us.anthropic.claude-sonnet-4-6"
 
   validation {
     condition     = startswith(var.bedrock_model_id, "us.")

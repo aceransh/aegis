@@ -16,21 +16,26 @@ class FakeECS:
         return {"taskDefinition": {"containerDefinitions": [{"image": f"repo/worker:{self.tags[revision]}"}]}}
 
 
-def run(tags, running, compare_status="ahead"):
+def run(tags, running, statuses=None, broken=()):
     calls = []
 
     def fetch(repo, base, head, token, timeout):
         calls.append((base, head))
+        if base in broken:
+            raise TimeoutError
         return {
-            "status": compare_status,
+            "status": (statuses or {}).get(base, "ahead"),
             "commits": [{"sha": "d" * 40, "commit": {"message": "change"}}],
             "files": [{"filename": "cmd/worker/main.go", "patch": "+bug"}],
         }
 
     result = find_changes(
-        FakeECS(tags, running), lambda: "token", "cost", "worker", "o/r", lambda: 30, fetch=fetch
+        FakeECS(tags, running), lambda: "token", "cost", "worker", "o/r", lambda: 60, fetch=fetch
     )
     return result, calls
+
+
+HISTORY = {1: "1111111", 2: "aaaaaaa", 3: "bbbbbbb", 4: "ccccccc", 5: "ddddddd"}
 
 
 class FindChangesTest(unittest.TestCase):
@@ -50,8 +55,26 @@ class FindChangesTest(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_rollback_is_reported_as_behind(self):
-        result, _ = run({1: "aaaaaaa", 2: "bbbbbbb"}, running=2, compare_status="behind")
+        result, _ = run({1: "aaaaaaa", 2: "bbbbbbb"}, running=2, statuses={"aaaaaaa": "behind"})
         self.assertEqual(result["status"], "behind")
+
+    def test_looks_back_three_deploys_newest_first(self):
+        result, calls = run(HISTORY, running=5)
+        self.assertEqual(calls, [("ccccccc", "ddddddd"), ("bbbbbbb", "ccccccc"), ("aaaaaaa", "bbbbbbb")])
+        self.assertEqual([d["current"] for d in result["deploys"]], ["ddddddd", "ccccccc", "bbbbbbb"])
+
+    def test_history_stops_at_an_earlier_rollback(self):
+        result, _ = run(HISTORY, running=5, statuses={"bbbbbbb": "behind"})
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["deploys"]), 1)
+
+    def test_failure_on_an_older_deploy_keeps_the_newer_ones(self):
+        result, _ = run(HISTORY, running=5, broken={"bbbbbbb"})
+        self.assertEqual((result["status"], len(result["deploys"])), ("ok", 1))
+
+    def test_failure_on_the_newest_deploy_is_not_hidden(self):
+        with self.assertRaises(TimeoutError):
+            run(HISTORY, running=5, broken={"ccccccc"})
 
 
 if __name__ == "__main__":

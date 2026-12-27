@@ -1,4 +1,4 @@
-"""Works out what changed between the code that is running and the code before it.
+"""Works out what changed in the last few deploys of the running code.
 
 The running image tag (a commit SHA) comes from ECS, not from "latest commit on main".
 Task definition responses also hold AUTH_TOKEN and DB_DSN in plain text, so only the
@@ -11,6 +11,8 @@ import urllib.request
 
 SHA_TAG = re.compile(r"[0-9a-f]{7,40}")
 MAX_REVISIONS_BACK = 20
+# A bug can stay quiet until load rises, so look further back than the last deploy.
+MAX_DEPLOYS = 3
 MAX_PATCH_CHARS = 20_000  # bounds what will later be sent to the model
 
 
@@ -21,24 +23,26 @@ def image_tag(ecs, task_definition):
 
 
 def deployed_tags(ecs, cluster, service):
-    """Return (current tag, previous different tag or None) for an ECS service."""
+    """Return the image tags an ECS service has run, newest first, repeats collapsed."""
     found = ecs.describe_services(cluster=cluster, services=[service])["services"]
     if not found:
         raise LookupError("service not found")
 
     arn = found[0]["taskDefinition"]  # .../task-definition/<family>:<revision>
     family, revision = arn.rsplit("/", 1)[-1].rsplit(":", 1)
-    current = image_tag(ecs, arn)
+    tags = [image_tag(ecs, arn)]
 
-    # A new revision can change only memory or env vars, so walk back until the
-    # image tag differs. Stop at the first different one, even if it isn't a SHA:
-    # skipping past it would compare across code we know nothing about.
+    # A new revision can change only memory or env vars, so a deploy is counted only
+    # when the image tag differs. A tag that isn't a SHA ends the walk: skipping past
+    # it would compare across code we know nothing about.
     oldest = max(1, int(revision) - MAX_REVISIONS_BACK)
     for number in range(int(revision) - 1, oldest - 1, -1):
         tag = image_tag(ecs, f"{family}:{number}")
-        if tag != current:
-            return current, tag
-    return current, None
+        if tag != tags[-1]:
+            tags.append(tag)
+            if len(tags) > MAX_DEPLOYS or not SHA_TAG.fullmatch(tag):
+                break
+    return tags
 
 
 def fetch_compare(repo, base, head, token, timeout):
@@ -56,8 +60,9 @@ def fetch_compare(repo, base, head, token, timeout):
 
 
 def find_changes(ecs, get_token, cluster, service, repo, remaining_seconds, fetch=fetch_compare):
-    current, previous = deployed_tags(ecs, cluster, service)
-    result = {"current": current, "previous": previous, "commits": [], "files": []}
+    tags = deployed_tags(ecs, cluster, service)
+    current, previous = tags[0], tags[1] if len(tags) > 1 else None
+    result = {"current": current, "previous": previous, "deploys": []}  # newest first
 
     if previous is None:
         return result | {"status": "no_previous_version"}
@@ -65,24 +70,44 @@ def find_changes(ecs, get_token, cluster, service, repo, remaining_seconds, fetc
         return result | {"status": "untraceable_tag"}
 
     token = get_token()
-    # Leave a few seconds of the Lambda's budget for whatever happens after this.
-    timeout = max(1, min(10, remaining_seconds() - 5))
-    compare = fetch(repo, previous, current, token, timeout)
-
     budget = MAX_PATCH_CHARS
-    for item in compare.get("files", []):
-        full = item.get("patch", "")
-        patch = full[:budget]
-        budget -= len(patch)
-        result["files"].append(
-            {"filename": item["filename"], "patch": patch, "complete": patch == full}
+    for head, base in zip(tags, tags[1:]):
+        if not SHA_TAG.fullmatch(base):
+            break
+        # Older deploys are a bonus: don't spend the model's time on them.
+        if result["deploys"] and remaining_seconds() < 40:
+            break
+        # Leave a few seconds of the Lambda's budget for whatever happens after this.
+        timeout = max(1, min(10, remaining_seconds() - 5))
+        try:
+            compare = fetch(repo, base, head, token, timeout)
+        except Exception as error:
+            if not result["deploys"]:
+                raise
+            print(f"event=history_cut, at={base}..{head} error={type(error).__name__}")
+            break
+
+        # "ahead" is a normal deploy. "behind" means that step was a rollback (GitHub
+        # lists no files for that direction), so the history before it isn't useful.
+        if compare["status"] != "ahead":
+            if not result["deploys"]:
+                return result | {"status": compare["status"]}
+            break
+
+        files = []
+        for item in compare.get("files", []):
+            full = item.get("patch", "")
+            patch = full[:budget]
+            budget -= len(patch)
+            files.append({"filename": item["filename"], "patch": patch, "complete": patch == full})
+        commits = [
+            {"sha": c["sha"][:7], "message": c["commit"]["message"]}
+            for c in compare.get("commits", [])
+        ]
+        result["deploys"].append(
+            {"previous": base, "current": head, "commits": commits, "files": files}
         )
-    result["commits"] = [
-        {"sha": c["sha"][:7], "message": c["commit"]["message"]} for c in compare.get("commits", [])
-    ]
-    # "ahead" is a normal deploy. "behind" means the running code is older than the
-    # previous one (a rollback), and GitHub lists no files for that direction.
-    return result | {"status": "ok" if compare["status"] == "ahead" else compare["status"]}
+    return result | {"status": "ok"}
 
 
 def gather(context):

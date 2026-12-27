@@ -42,10 +42,11 @@ def handler(event, context):
         print(f"event=changes_failed, error={type(error).__name__} code={getattr(error, 'code', None)}")
         return
 
+    files = sorted({f["filename"] for d in changes["deploys"] for f in d["files"]})
     print(
         f"event=changes_found, status={changes['status']} current={changes['current']} "
-        f"previous={changes['previous']} commits={len(changes['commits'])} "
-        f"files={json.dumps([f['filename'] for f in changes['files']])}"
+        f"previous={changes['previous']} deploys={len(changes['deploys'])} "
+        f"files={json.dumps(files)}"
     )
 
     if changes["status"] != "ok":
@@ -68,10 +69,11 @@ def handler(event, context):
         return
 
     # json.dumps keeps the multi-line answer on one log line. The verdict and rollback
-    # are the checked ones; `answer` is what the model actually said.
+    # fields are the checked ones; `answer` is what the model actually said.
     report = analysis["report"]
     print(
-        f"event=analysis_done, verdict={report['verdict']} rollback={report['rollback']} "
+        f"event=analysis_done, verdict={report['verdict']} suspect={report['suspect']} "
+        f"rollback_to={report['rollback_to']} undoes={json.dumps(report['rollback_undoes'])} "
         f"rejected={report['rejected']} model={model_id} stop_reason={analysis['stop_reason']} "
         f"input_tokens={analysis['input_tokens']} output_tokens={analysis['output_tokens']} "
         f"answer={json.dumps(analysis['text'])}"
