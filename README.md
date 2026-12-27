@@ -1,135 +1,130 @@
 # Aegis 🛡️
 
-> **Autonomous AI-SRE Incident Response & Distributed Task Queue**
->
-> 🚧 **Status:** *Under Active Development (Phase 2: Infrastructure as Code)*
+> A fault-tolerant task queue in **Go** and **PostgreSQL**, deployed to AWS with **Terraform**, with an
+> incident agent that reads the recent code changes when the error rate alarm fires.
 
----
+This is a learning project. It is built to understand *why* distributed systems are designed the way
+they are; `docs/LEARNINGS.md` is the development log.
 
-## 📌 Overview
+## Status
 
-**Aegis** is a fault-tolerant distributed task queue engineered in **Go** and backed by **PostgreSQL**.
+| Piece | State |
+| --- | --- |
+| Task queue (broker, worker, Postgres) | Working, with integration tests |
+| AWS cost tier (ECS Fargate + RDS) | Deployed and verified, then torn down between sessions |
+| AWS production tier | Written and `plan`ned, never applied |
+| Error-rate alarm from broker logs | Metrics verified with real traffic; alarm-to-Lambda wiring verified by forcing the alarm |
+| Incident agent: diff and verdict | Verified in AWS |
+| Incident agent: Slack post | **Not built yet** |
+| End-to-end fire drill with a real bad deploy | **Not done yet** |
 
-Beyond job queue execution, Aegis features an **autonomous AI SRE Agent** designed for closed-loop incident management. When the application experiences elevated failure rates, the AI engine detects the anomaly via CloudWatch, extracts bad commit context from GitHub, runs root cause analysis (RCA) via Amazon Bedrock LLM, and posts an incident brief to Slack with a one-click human approval for safe rollback.
+## The queue
 
----
+- **Leases.** A worker borrows a job for 30 seconds. If it dies, a sweeper puts the job back.
+- **Fencing tokens.** Every lease gets a new `lease_id`; `/ack` and `/fail` with an old one get `409`.
+- **Row locks.** `/poll` and the sweeper use `FOR UPDATE SKIP LOCKED`, so workers never wait on each
+  other's rows or receive the same job.
+- **Idempotent enqueue.** An `Idempotency-Key` header makes a retried request return the first job.
+- **Retries and dead letters.** `/fail` backs off exponentially with full jitter, then marks the job `DEAD`.
+- **Long polling.** `/poll` waits up to 30 seconds for work.
 
-## 🏗️ System Architecture
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /enqueue`, `/poll`, `/ack`, `/fail` | Job lifecycle (bearer token) |
+| `GET /jobs`, `/dead` | Inspection (bearer token) |
+| `GET /health`, `/metrics` | Health check and Prometheus metrics (open) |
 
-Aegis is designed for enterprise-grade high availability while offering a cost-optimized deployment model for live portfolio demonstrations.
-
-### 1. Target Enterprise Architecture (Multi-AZ / Production)
-
-*Strict network isolation spanning multiple Availability Zones, private application/data subnets, synchronous database failover, and serverless container compute.*
-
-![Aegis Production Deployment](docs/aegis-prod.png)
-
----
-
-### 2. Cost-Optimized Deployment (Spin-Up-On-Demand Demo)
-
-*Single-AZ real ECS Fargate + RDS, not a simulated substitute — same primitives as the
-production tier, sized and scheduled for near-zero idle cost instead of removed. Fargate
-tasks run in a **public subnet** with no ALB and no NAT Gateway (both are always-billed
-regardless of traffic, ~$16-20/mo and ~$32/mo respectively, with no free tier at any account
-age), so the task's security group is the isolation boundary instead of subnet placement.
-RDS sits in a genuinely **private subnet** — it never initiates outbound traffic, so it needs
-no NAT/egress path at all, meaning it costs nothing extra to keep it off the public internet
-entirely, unlike the compute side. `desired_count` scales to 0 between sessions rather than
-staying live, so there's no permanent URL — this tier is `apply`'d before a demo and
-`destroy`'d (or scaled down) after, targeting pennies per session rather than a 24/7 bill.
-RDS `db.t3/t4g.micro` single-AZ is free-tier eligible only on accounts under 12 months old —
-verified per-account, not assumed. The AI observability pipeline is unchanged from the target
-design.*
+## The incident agent
 
 ```mermaid
 graph TD
-    subgraph AWS Cloud
-        subgraph Cost-Optimized VPC
-            subgraph Availability Zone: us-east-1a
-                subgraph Public Subnet
-                    FARGATE[Fargate: Broker & Worker<br/>assign_public_ip = true<br/>desired_count: 0 to N on demand]
-                end
-                subgraph Private Subnet
-                    RDS[(PostgreSQL: Single-AZ<br/>SG-scoped to Fargate task only<br/>no NAT needed - no outbound traffic)]
-                end
-            end
-        end
-
-        CW[CloudWatch]
-        LAMBDA[AI SRE Lambda]
-    end
-
-    %% Internal Traffic Flow
-    Internet((Internet / You)) -->|ephemeral public IP| FARGATE
-    FARGATE -->|Read / Write| RDS
-
-    %% Observability Flow
-    FARGATE -.->|Ship Logs| CW
-    CW -->|> 5% Error Alarm| LAMBDA
-
-    %% AI Agent Flow
-    subgraph External APIs
-        GH[GitHub]
-        LLM[Amazon Bedrock]
-        SLACK[Slack]
-    end
-
-    LAMBDA -->|Fetch Commit Diff| GH
-    LAMBDA -->|Analyze Logic| LLM
-    LAMBDA -->|Post RCA| SLACK
-    USER((You)) -.->|Approve Rollback| GH
-    SLACK -.->|Alert| USER
-
+    BROKER[Broker logs] --> FILTER[CloudWatch metric filters]
+    FILTER --> ALARM[Alarm: more than 5% of attempts failed or expired]
+    ALARM --> LAMBDA[Lambda]
+    LAMBDA -->|which image tags ran?| ECS[ECS task definitions]
+    LAMBDA -->|diff of up to 3 deploys| GH[GitHub]
+    LAMBDA -->|does this explain it?| LLM[Claude Sonnet 4.6 on Bedrock]
+    LLM --> CHECK[Code checks the answer]
+    CHECK -.->|planned| SLACK[Slack]
+    SLACK -.->|a person decides| HUMAN((You))
 ```
 
----
+The model is not trusted on its own:
 
-## ⚡ Tech Stack & Architecture Highlights
+- Blame is accepted only if the answer quotes a line that was really added or removed in the diff.
+- A rollback is suggested only for a `likely_cause` verdict, and the **code** picks the version.
+- "No related change" is an accepted answer, because many incidents are not caused by a deploy.
+- Nothing rolls back automatically. A person runs the command.
 
-| Component | Technologies | Engineering Highlights |
-| --- | --- | --- |
-| **Backend Core** | Go (Golang), PostgreSQL | Concurrent Broker/Worker queue pattern using `FOR UPDATE SKIP LOCKED` for lock-free job distribution. |
-| **Infrastructure** | Terraform, AWS ECS Fargate, RDS, ALB, VPC | Declarative Infrastructure-as-Code modularized for clean environment overrides. |
-| **Observability** | AWS CloudWatch | Structured log streaming and error rate alarms thresholded at >5%. |
-| **AI SRE Agent** | AWS Lambda, Amazon Bedrock, GitHub API, Slack Webhooks | Serverless event-driven RCA generator and human-in-the-loop incident response engine. |
+In a small comparison (3 runs each, from a laptop), Claude Haiku 4.5 found a planted bug but also
+suspected a harmless diff every time; Sonnet 4.6 was correct on both, 6 out of 6.
 
----
+## Deployment
 
-## 🛣️ Project Roadmap
+Two Terraform environments share the modules in `infra/modules/`.
 
-- [x] **Phase 1: Backend Task Queue (Go)**
-  - [x] HTTP Broker API (`/enqueue` job endpoints)
-  - [x] PostgreSQL state engine with row-level concurrency locking (`SKIP LOCKED`)
-  - [x] Worker polling, exponential backoff, and DLQ handling
-- [🔄] **Phase 2: Infrastructure as Code (Terraform)**
-  - [x] Excalidraw & Mermaid architectural blueprints
-  - [ ] AWS Networking module (Multi-AZ capable, deployable as Single-AZ)
-  - [ ] ECS Fargate task definitions & ALB routing
-  - [ ] Managed RDS PostgreSQL provisioning
-- [ ] **Phase 3: Autonomous AI SRE Engine**
-  - [ ] CloudWatch metric stream & alarm thresholding (>5% error rate)
-  - [ ] Lambda RCA handler (Gemini/Amazon Bedrock + GitHub Commit Context + Slack Webhooks)
-  - [ ] Human-in-the-loop rollback approval integration
-- [ ] **Phase 4: Chaos Engineering & Failure Injection (Demo Suite)**
-  - [ ] **Application-Level:** Poison-pill payloads & synthetic 500 error spikes
-  - [ ] **Infrastructure-Level:** ECS Fargate container termination & network latency injection
-  - [ ] *(Optional)* **Database-Level:** Connection pool exhaustion & deadlock simulation
+**Cost tier** (`infra/environments/cost/`, applied): Fargate tasks in a public subnet with no load
+balancer or NAT gateway, RDS in private subnets reachable only from the tasks' security group, and
+ECS Service Connect between worker and broker. Applied for a session, then destroyed.
 
----
+**Production tier** (`infra/environments/prod/`, plan only): private subnets, ALB, VPC endpoints and
+Multi-AZ RDS.
 
-## ⚙️ Repository Structure
+![Aegis production design](docs/aegis-prod.png)
+
+Images are tagged with the commit SHA in an immutable ECR repository, so the running tag always
+identifies the running code:
+
+```bash
+./scripts/push_images.sh   # refuses uncommitted or unpushed code
+```
+
+Then set `image_tag` in the environment's `terraform.tfvars` and apply.
+
+## Running locally
+
+```bash
+docker compose up -d postgres
+export AUTH_TOKEN=local-dev-token
+DB_DSN="postgres://aegis_user:aegis_password@localhost:5432/aegisDB?sslmode=disable" go run ./cmd/broker
+```
+
+In a second terminal:
+
+```bash
+export AUTH_TOKEN=local-dev-token
+go run ./cmd/worker
+```
+
+Tests:
+
+```bash
+go test ./... -count=1
+```
+
+```bash
+cd lambda/incident_agent && python3 -m unittest
+```
+
+## Known limitations
+
+- A job whose worker keeps dying is re-queued forever; lease expiry does not count as an attempt.
+- A request that fails after claiming an idempotency key leaves the key stuck, so retries get `409`.
+- A long-polling worker can miss a wake-up and sit idle until its 30-second timeout.
+- `docker compose up` for the full stack does not set `AUTH_TOKEN`, so broker and worker exit.
+- The alarm ignores periods with fewer than 20 attempts, so a dead broker or very slow jobs look healthy.
+- The agent looks back at most 3 deploys, and its prompt hardcodes the 30-second lease.
+- Database password and API token are plain environment variables in the ECS task definitions.
+
+## Repository structure
 
 ```text
 aegis/
-├── .github/workflows/   # CI/CD automation pipelines
-├── cmd/
-│   ├── broker/          # Entry point for HTTP API Broker
-│   └── worker/          # Entry point for Queue Processing Worker
-├── internal/            # Application domain logic & DB driver
-├── infra/               # Modular Terraform configuration files
-└── docs/                # Architecture diagrams and assets
-
+├── cmd/broker, cmd/worker   # the two Go binaries
+├── internal/                # database, schema, models, test helpers
+├── lambda/incident_agent/   # Python incident agent and its tests
+├── infra/modules/           # networking, compute, database, agent
+├── infra/environments/      # cost (applied), prod (plan only)
+├── scripts/                 # image build, load and failure harness
+└── docs/                    # development log, diagrams
 ```
-
----

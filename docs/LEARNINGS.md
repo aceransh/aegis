@@ -456,3 +456,122 @@ Infrastructure as code is just as unforgiving as application logic. Moving from 
 * Re-architected `main.go` to support graceful shutdowns, ensuring active requests finish and the PostgreSQL connection pool (`db.Close()`) is cleanly severed before the process exits.
 * Instrumented the application with the Prometheus Go client, creating counters to track total enqueued, acknowledged, and failed jobs.
 * Exposed the telemetry via `promhttp.Handler()` and strategically placed the `.Inc()` metric calls strictly *after* successful database `tx.Commit()` calls to guarantee 100% accurate dashboard telemetry.
+
+---
+
+# Phase 2 — Infrastructure (day numbers from here follow `docs/PLAN.md`)
+
+## Days 1-3 — Networking and ECS
+
+### Concepts Learned
+
+- **Terraform state and plan:** the code says what should exist, the state says what does, and `plan`
+  is the difference.
+- **Modules** pass values through variables (in) and outputs (out), wired in the environment file.
+- **Public vs private subnet** is decided by the route table. **Security groups** decide who may connect.
+- **Execution role vs task role:** one lets ECS pull the image and ship logs; the other is for the
+  application's own AWS calls.
+
+## Days 4-9 — Addresses, RDS and the first real deployment
+
+### Concepts Learned
+
+- Fargate IPs change with every task, so look them up or use service discovery.
+- RDS in a private subnet, reachable only from the compute security group.
+- A `moved` block renames a resource without destroying it.
+- A value dependency couples lifecycles: the broker's task definition uses the database address, so
+  destroying the database also destroys the broker service.
+
+### Failures That Only Showed Up in AWS
+
+- The schema was never applied to RDS, because it only ran on local Docker's first boot. Fixed by
+  embedding it and migrating on startup.
+- The worker's Service Connect proxy kept routing to a dead broker task until the worker was redeployed.
+
+## Days 10-11 — Production tier and authentication
+
+### Concepts Learned
+
+- NAT gateway vs PrivateLink: private tasks that only need AWS services do not need an internet route.
+- Security groups that reference each other need separate rule resources, or Terraform sees a cycle.
+- Some names are unique per account, not per VPC, so environments need prefixes.
+- Constant-time token comparison, and refusing to start when the token is unset (fail closed).
+
+# Phase 3 — The incident agent
+
+## Day 12 — Turning logs into metrics
+
+### Concepts Learned
+
+- CloudWatch cannot see Prometheus counters. Metric filters count matching log lines instead.
+- **A log line that is counted must mean the change really happened**, so it goes after `tx.Commit()`.
+- A quoted filter term matches substrings: `event=job_failed` also matched `job_failed_permanently`.
+- Change the producer before tightening the consumer (backward-compatible rollout).
+- No data is not zero: an idle or dead broker produces no data point at all.
+
+## Day 13 — Alarm and Lambda
+
+### Concepts Learned
+
+- Error rate = (failed + expired) / (acked + failed + expired), ignored under 20 attempts so that
+  1 failure in 2 does not page anyone. 2 of 3 periods must breach.
+- Alarm actions fire on a **change of state**, not every minute it stays bad.
+- Three separate permissions: the trust policy (who may wear the role), the role's policies (what it
+  may do) and the Lambda permission (who may invoke it).
+- **Confused deputy:** the alarm service principal is shared by all AWS customers, so pin the
+  permission with `source_arn` and `source_account`.
+- Lambda retries a failed async invocation, so the handler never raises.
+
+## Day 14 — Knowing what is running
+
+### Concepts Learned
+
+- "Latest commit on main" is not what is deployed. The image tag in the ECS task definition is.
+- Immutable SHA tags make that reliable; `latest` makes it unanswerable.
+- Task definition revisions never change, so walking back through them gives deploy history.
+- Secrets go in SSM `SecureString`, created by hand so they never enter Terraform state.
+
+## Day 15 — Asking a model for the root cause
+
+### Concepts Learned
+
+- **Converse API:** one request shape for every chat model on Bedrock.
+- Listed is not the same as allowed: model access is granted per account.
+- **A prompt is a request, not a guarantee.** What matters is checked in code.
+- A real quote with bad reasoning still passes a quote check, so a second rule limits the damage:
+  rollback only on `likely_cause`.
+- **False alarms vs missed bugs:** making one rarer usually makes the other more common.
+- Give the model the facts it cannot see in a diff (the 30-second lease), and remember they can go stale.
+- Test a model change by running the same inputs, including one with a known bug.
+
+### What Went Wrong on the Way
+
+- Haiku 4.5 blamed a harmless diff twice in AWS and suggested a rollback, with reasons starting "if".
+- Comparing only the last deploy would miss a bug that stays quiet until load rises.
+
+# Corrections and Open Bugs
+
+Found by re-reading `cmd/broker/main.go` on 2026-12-27. None has been reproduced with a test yet.
+
+1. **Lost wake-up is still possible.** Day 10 says the lock around `Signal()` prevents it. `/poll` runs
+   its query *without* the lock, so a signal sent between the empty result and `Wait()` is lost.
+2. **The poll deadline uses `Signal()`**, which may wake a different waiter. `Broadcast()` semantics differ.
+3. **The sweeper signals once**, however many jobs it re-queued, and `/fail` never signals.
+4. **Lease expiry does not increment `attempts`**, so a job that kills its worker never reaches `DEAD`.
+5. **The idempotency claim is its own statement**, outside the job transaction. A bad body or a crash
+   after it leaves the key `PENDING` forever.
+6. **`/poll` ignores client disconnects** and can lease a job to a worker that has gone.
+7. **Shutdown gives 5 seconds but `/poll` blocks for 30**, so a deploy with idle workers ends in
+   `log.Fatalf`.
+8. **`docker-compose.yml` has no `AUTH_TOKEN`**, so the full local stack has not started since Day 11.
+
+# Self-Test (answer without looking)
+
+1. A worker stalls for 40 seconds, then acks. Walk through every check that runs.
+2. Why `SKIP LOCKED` in `/poll` but plain `FOR UPDATE` in `/ack`?
+3. Why must the signal come after the commit, and why is that still not enough to avoid lost wake-ups?
+4. The alarm is green. Name two ways the system can be completely broken.
+5. Why does the agent read the image tag from ECS instead of asking GitHub for the latest commit?
+6. The model quotes a real line and gives a wrong reason. What happens?
+7. You deploy A, then B with a latent bug, then C. What does the agent compare, and what does a
+   rollback to A cost you?
