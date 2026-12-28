@@ -140,8 +140,8 @@ def run_analysis(context, model_id, symptom, changes):
     from botocore.config import Config
 
     # One attempt only: a retry could outlive the function and lose the whole run.
-    # The 5s held back is for whatever still has to happen afterwards.
-    seconds = context.get_remaining_time_in_millis() / 1000 - 5
+    # The 10s held back is for the Slack post that still has to happen afterwards.
+    seconds = context.get_remaining_time_in_millis() / 1000 - 10
     config = Config(
         connect_timeout=3,
         read_timeout=max(1, min(30, seconds)),

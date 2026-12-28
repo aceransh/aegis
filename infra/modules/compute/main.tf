@@ -268,7 +268,7 @@ resource "aws_ecs_service" "worker" {
   name            = "worker"
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.worker.arn
-  desired_count   = 0
+  desired_count   = 0 # starting value only, see lifecycle below
   depends_on      = [aws_iam_role_policy_attachment.main]
   launch_type     = "FARGATE"
 
@@ -280,6 +280,12 @@ resource "aws_ecs_service" "worker" {
 
   service_connect_configuration {
     enabled = true
+  }
+
+  # Workers are scaled outside Terraform. Without this, any apply (including the
+  # rollback command the incident agent suggests) would set the count back to 0.
+  lifecycle {
+    ignore_changes = [desired_count]
   }
 }
 

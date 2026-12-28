@@ -30,7 +30,8 @@ data "aws_region" "current" {}
 locals {
   account_region = "${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}"
   # Created by hand (aws ssm put-parameter) so the token never enters Terraform state.
-  github_token_param = "/aegis/${var.cluster_name}/github-token"
+  github_token_param  = "/aegis/${var.cluster_name}/github-token"
+  slack_webhook_param = "/aegis/${var.cluster_name}/slack-webhook"
 }
 
 # Read-only access to exactly what changes.py looks up. Decrypting the parameter needs
@@ -46,6 +47,11 @@ resource "aws_iam_role_policy" "incident_agent_read" {
         Effect   = "Allow"
         Action   = "ssm:GetParameter"
         Resource = "arn:aws:ssm:${local.account_region}:parameter${local.github_token_param}"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "arn:aws:ssm:${local.account_region}:parameter${local.slack_webhook_param}"
       },
       {
         Effect   = "Allow"
@@ -94,7 +100,7 @@ resource "aws_iam_role_policy" "incident_agent_bedrock" {
 data "archive_file" "incident_agent" {
   type        = "zip"
   source_dir  = "${path.module}/../../../lambda/incident_agent"
-  excludes    = ["sample_event.json", "test_changes.py", "test_analyze.py", "__pycache__"]
+  excludes    = ["sample_event.json", "test_changes.py", "test_analyze.py", "test_slack.py", "test_handler.py", "__pycache__"]
   output_path = "${path.root}/.terraform/incident_agent.zip"
 }
 
@@ -121,11 +127,12 @@ resource "aws_lambda_function" "incident_agent" {
 
   environment {
     variables = {
-      CLUSTER_NAME       = var.cluster_name
-      SERVICE_NAME       = var.watched_service
-      GITHUB_REPO        = var.github_repo
-      GITHUB_TOKEN_PARAM = local.github_token_param
-      BEDROCK_MODEL_ID   = var.bedrock_model_id
+      CLUSTER_NAME        = var.cluster_name
+      SERVICE_NAME        = var.watched_service
+      GITHUB_REPO         = var.github_repo
+      GITHUB_TOKEN_PARAM  = local.github_token_param
+      SLACK_WEBHOOK_PARAM = local.slack_webhook_param
+      BEDROCK_MODEL_ID    = var.bedrock_model_id
     }
   }
 

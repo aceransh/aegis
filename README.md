@@ -15,7 +15,7 @@ they are; `docs/LEARNINGS.md` is the development log.
 | AWS production tier | Written and `plan`ned, never applied |
 | Error-rate alarm from broker logs | Metrics verified with real traffic; alarm-to-Lambda wiring verified by forcing the alarm |
 | Incident agent: diff and verdict | Verified in AWS |
-| Incident agent: Slack post | **Not built yet** |
+| Incident agent: Slack post | Verified in AWS with a test event; the rollback command is only unit-tested |
 | End-to-end fire drill with a real bad deploy | **Not done yet** |
 
 ## The queue
@@ -45,8 +45,8 @@ graph TD
     LAMBDA -->|diff of up to 3 deploys| GH[GitHub]
     LAMBDA -->|does this explain it?| LLM[Claude Sonnet 4.6 on Bedrock]
     LLM --> CHECK[Code checks the answer]
-    CHECK -.->|planned| SLACK[Slack]
-    SLACK -.->|a person decides| HUMAN((You))
+    CHECK --> SLACK[Slack]
+    SLACK -->|a person decides| HUMAN((You))
 ```
 
 The model is not trusted on its own:
@@ -55,6 +55,8 @@ The model is not trusted on its own:
 - A rollback is suggested only for a `likely_cause` verdict, and the **code** picks the version.
 - "No related change" is an accepted answer, because many incidents are not caused by a deploy.
 - Nothing rolls back automatically. A person runs the command.
+- A message is posted even when the lookup or the model call fails. Only the code can write the
+  command block; model and commit text is stripped of formatting that could fake one.
 
 In a small comparison (3 runs each, from a laptop), Claude Haiku 4.5 found a planted bug but also
 suspected a harmless diff every time; Sonnet 4.6 was correct on both, 6 out of 6.

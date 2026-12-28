@@ -1,7 +1,8 @@
 """Entry point for the incident agent: invoked by the cost/prod error-rate alarm.
 
-It finds what changed between deployed versions (changes.py) and asks a model on
-Bedrock whether that change explains the alarm (analyze.py). The Slack post comes next.
+It finds what changed between deployed versions (changes.py), asks a model on Bedrock
+whether that change explains the alarm (analyze.py) and posts the result to Slack
+(slack.py).
 
 CloudWatch invokes this asynchronously, so the return value is ignored. Raising an
 exception makes Lambda retry the invocation, which later would repeat the Bedrock and
@@ -12,6 +13,7 @@ import os
 
 from analyze import run_analysis
 from changes import gather
+from slack import build_message, post
 
 
 def handler(event, context):
@@ -34,13 +36,34 @@ def handler(event, context):
         f"reason={state.get('reason')}"
     )
 
+    configuration = alarm.get("configuration") or {}
+    symptom = configuration.get("description") or "Job error rate is too high"
+    changes, report = investigate(context, symptom)
+
+    # One send for every outcome, including the failed ones.
+    try:
+        post(build_message(
+            alarm.get("alarmName"), symptom, os.environ["CLUSTER_NAME"], changes, report
+        ))
+        print("event=slack_sent")
+    except Exception as error:
+        # Never raise. Log only the type and code: some URL errors include the URL.
+        detail = (getattr(error, "response", None) or {}).get("Error", {})
+        print(
+            f"event=slack_failed, error={type(error).__name__} "
+            f"code={detail.get('Code') or getattr(error, 'code', None)}"
+        )
+
+
+def investigate(context, symptom):
+    """Return (changes, report). Either is None if that step didn't happen."""
     try:
         changes = gather(context)
     except Exception as error:
         # Never raise (see above). Log only the type and HTTP code: some error
         # messages echo request headers, which would put the token in the log.
         print(f"event=changes_failed, error={type(error).__name__} code={getattr(error, 'code', None)}")
-        return
+        return None, None
 
     files = sorted({f["filename"] for d in changes["deploys"] for f in d["files"]})
     print(
@@ -51,10 +74,8 @@ def handler(event, context):
 
     if changes["status"] != "ok":
         print(f"event=analysis_skipped, reason={changes['status']}")
-        return
+        return changes, None
 
-    configuration = alarm.get("configuration") or {}
-    symptom = configuration.get("description") or "Job error rate is too high"
     try:
         model_id = os.environ["BEDROCK_MODEL_ID"]
         analysis = run_analysis(context, model_id, symptom, changes)
@@ -66,7 +87,7 @@ def handler(event, context):
             f"event=analysis_failed, error={type(error).__name__} code={detail.get('Code')} "
             f"message={json.dumps(detail.get('Message'))}"
         )
-        return
+        return changes, None
 
     # json.dumps keeps the multi-line answer on one log line. The verdict and rollback
     # fields are the checked ones; `answer` is what the model actually said.
@@ -78,3 +99,4 @@ def handler(event, context):
         f"input_tokens={analysis['input_tokens']} output_tokens={analysis['output_tokens']} "
         f"answer={json.dumps(analysis['text'])}"
     )
+    return changes, report
