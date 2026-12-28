@@ -42,12 +42,46 @@ type Server struct {
 	db      *sql.DB
 	jobsMu  sync.Mutex
 	jobCond *sync.Cond
+
+	// Both guarded by jobsMu. generation goes up every time new work appears, so a
+	// poller can tell that something arrived after it looked and before it slept.
+	generation uint64
+	closing    bool
 }
 
 func NewServer(db *sql.DB) *Server {
 	server := &Server{db: db}
 	server.jobCond = sync.NewCond(&server.jobsMu)
 	return server
+}
+
+// notify wakes up to n waiting pollers. Call it only after the commit that made the
+// jobs visible.
+func (s *Server) notify(n int) {
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
+
+	s.generation++
+	for i := 0; i < n; i++ {
+		s.jobCond.Signal()
+	}
+}
+
+// wakeAll makes every waiting poller re-check whether it should still be waiting.
+func (s *Server) wakeAll() {
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
+
+	s.jobCond.Broadcast()
+}
+
+// Stop releases every waiting /poll, so a shutdown doesn't have to outlast them.
+func (s *Server) Stop() {
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
+
+	s.closing = true
+	s.jobCond.Broadcast()
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -58,45 +92,6 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
-	}
-
-	idemKey := r.Header.Get("Idempotency-Key")
-	if idemKey != "" {
-		// 1. Try to lock the key by inserting PENDING
-		result, err := s.db.Exec(`
-				INSERT INTO Idems (idem_key, status) 
-				VALUES ($1, 'PENDING') 
-				ON CONFLICT (idem_key) DO NOTHING;
-			`, idemKey) //since we do on conflict do nothing it means if it already exists or it is already pointing to jobId no error will throw and just move on.
-		if err != nil {
-			log.Println("Insert idempotency error:", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-
-		rows, _ := result.RowsAffected()
-		// 2. If rows == 0, the key already existed. We need to check its status.
-		if rows == 0 {
-			var status string
-			var existingJobID sql.NullString // Safely handles NULLs!
-
-			err := s.db.QueryRow("SELECT status, job_id FROM Idems WHERE idem_key = $1", idemKey).Scan(&status, &existingJobID)
-			if err != nil {
-				log.Println("Query idempotency error:", err)
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-
-			if status == "PENDING" { //job is already currently being made which is why its pending
-				w.WriteHeader(http.StatusConflict)
-				return
-			}
-
-			// It must be COMPLETED, so return the existing job ID
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"job_id":"%s"}`, existingJobID.String)
-			return
-		}
 	}
 
 	var req models.EnqueueRequest
@@ -117,6 +112,37 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
+	idemKey := r.Header.Get("Idempotency-Key")
+	if idemKey != "" {
+		// The claim on a key is a lock that lives as long as this transaction, so a
+		// failed request or a crashed broker frees it. Two keys with the same hash
+		// would only cause a spurious 409, which the client retries.
+		var claimed bool
+		err = tx.QueryRow("SELECT pg_try_advisory_xact_lock(hashtext($1))", idemKey).Scan(&claimed)
+		if err != nil {
+			log.Println("Idempotency lock error:", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if !claimed { // another request with this key is still in progress
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+
+		var existingJobID sql.NullString
+		err = tx.QueryRow("SELECT job_id FROM Idems WHERE idem_key = $1 AND status = 'COMPLETED'", idemKey).Scan(&existingJobID)
+		if err == nil {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"job_id":"%s"}`, existingJobID.String)
+			return
+		}
+		if err != sql.ErrNoRows {
+			log.Println("Query idempotency error:", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+	}
+
 	_, err = tx.Exec("INSERT INTO Jobs (id, payload, state) VALUES ($1, $2, $3)", id, req.Payload, models.StateQueued)
 	if err != nil {
 		log.Println("Failed to insert job: ", err)
@@ -124,11 +150,14 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// return triggers defer tx.Rollback() if it fails
+	// Saved in the same transaction as the job, so the key and the job exist together
+	// or not at all. The upsert also repairs a key an older build left PENDING.
 	if idemKey != "" {
-		_, err = tx.Exec("UPDATE Idems SET status = 'COMPLETED', job_id = $1 WHERE idem_key = $2", id, idemKey)
+		_, err = tx.Exec(`
+			INSERT INTO Idems (idem_key, status, job_id) VALUES ($1, 'COMPLETED', $2)
+			ON CONFLICT (idem_key) DO UPDATE SET status = 'COMPLETED', job_id = $2`, idemKey, id)
 		if err != nil {
-			log.Println("Failed to update idem_key: ", err)
+			log.Println("Failed to save idem_key: ", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -141,9 +170,7 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.jobsMu.Lock()
-	s.jobCond.Signal()
-	s.jobsMu.Unlock()
+	s.notify(1)
 
 	jobsEnqueuedMetric.Inc()
 
@@ -170,10 +197,32 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	timeout := 30 * time.Second
-	deadline := time.Now().Add(timeout)
+	ctx := r.Context()
+	deadline := time.Now().Add(30 * time.Second)
+
+	// A sleeping poller can't watch a clock or a connection, so both wake it.
+	timer := time.AfterFunc(time.Until(deadline), s.wakeAll)
+	defer timer.Stop()
+	stopWatching := context.AfterFunc(ctx, s.wakeAll)
+	defer stopWatching()
 
 	for {
+		// Read before looking: anything that arrives after this changes generation.
+		s.jobsMu.Lock()
+		seen, closing := s.generation, s.closing
+		s.jobsMu.Unlock()
+
+		if closing {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if ctx.Err() != nil { // the worker left: don't lease it a job
+			s.jobsMu.Lock()
+			s.jobCond.Signal() // pass on a wake-up this request may have used up
+			s.jobsMu.Unlock()
+			return
+		}
+
 		now := time.Now().Unix()
 		var job models.Job
 
@@ -202,23 +251,16 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 
 		case sql.ErrNoRows:
 			//when no job available
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
+			if !time.Now().Before(deadline) {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 
-			timer := time.AfterFunc(remaining, func() {
-				s.jobsMu.Lock()
-				s.jobCond.Signal()
-				s.jobsMu.Unlock()
-			})
-
 			s.jobsMu.Lock()
-			s.jobCond.Wait()
+			for s.generation == seen && !s.closing && ctx.Err() == nil && time.Now().Before(deadline) {
+				s.jobCond.Wait()
+			}
 			s.jobsMu.Unlock()
-
-			timer.Stop()
 
 		default:
 			log.Println("Failed to poll for job: ", err)
@@ -398,6 +440,7 @@ func (s *Server) handleFail(w http.ResponseWriter, r *http.Request) {
 
 	// Record failure
 	job.Attempts++
+	var delay int64
 
 	// Too many tries => DEAD (DLQ behavior)
 	if job.Attempts >= job.MaxTries {
@@ -409,7 +452,7 @@ func (s *Server) handleFail(w http.ResponseWriter, r *http.Request) {
 	} else {
 
 		// Retry later with backoff + full jitter
-		delay := retryDelaySeconds(job.Attempts)
+		delay = retryDelaySeconds(job.Attempts)
 
 		job.State = models.StateQueued
 		job.LeaseOwner = ""
@@ -434,6 +477,12 @@ func (s *Server) handleFail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jobsFailedMetric.Inc()
+
+	// Nothing else would wake a sleeping poller when the backoff ends. The timer is
+	// lost on restart, but every poll looks again within 30 seconds anyway.
+	if job.State == models.StateQueued {
+		time.AfterFunc(time.Duration(delay)*time.Second, func() { s.notify(1) })
+	}
 
 	// Logged only after the commit: the CloudWatch metric filters count these lines,
 	// so a line must mean the state change really happened.
@@ -561,27 +610,37 @@ func (s *Server) Sweep() []uuid.UUID {
 	}
 	defer tx.Rollback()
 
+	// An expired lease is an attempt: otherwise a job that crashes its worker would be
+	// handed out forever and never reach DEAD.
 	rows, err := tx.Query(`
 		UPDATE Jobs 
-		SET state=$1, lease_owner=NULL, lease_expires_at=0, next_available_at=0 
+		SET attempts = attempts + 1,
+			state = CASE WHEN attempts + 1 >= max_tries THEN 'DEAD'::job_state ELSE 'QUEUED'::job_state END,
+			lease_owner=NULL, lease_expires_at=0, next_available_at=0 
 		WHERE id IN (
-			SELECT id from Jobs WHERE state = 'LEASED' AND lease_expires_at <= $2 
+			SELECT id from Jobs WHERE state = 'LEASED' AND lease_expires_at <= $1 
 			FOR UPDATE SKIP LOCKED
-		) RETURNING id`, models.StateQueued, now)
+		) RETURNING id, state, attempts`, now)
 	if err != nil {
 		log.Println("Error with tx.Query(): ", err)
 		return expiredIDs
 	}
 	defer rows.Close()
 
+	dead := make(map[uuid.UUID]int) // job id -> attempts used
 	for rows.Next() {
 		var id uuid.UUID
-		err = rows.Scan(&id)
+		var state models.JobState
+		var attempts int
+		err = rows.Scan(&id, &state, &attempts)
 		if err != nil {
 			log.Println("Error with rows.Scan(): ", err)
 			return expiredIDs
 		}
 		expiredIDs = append(expiredIDs, id)
+		if state == models.StateDead {
+			dead[id] = attempts
+		}
 	}
 	if err = rows.Err(); err != nil {
 		log.Println("Error with iteration: ", err)
@@ -597,12 +656,16 @@ func (s *Server) Sweep() []uuid.UUID {
 		logEvent("lease_expired", map[string]interface{}{
 			"job_id": id,
 		})
+		if attempts, ok := dead[id]; ok {
+			logEvent("job_dead", map[string]interface{}{
+				"job_id":   id,
+				"attempts": attempts,
+			})
+		}
 	}
 
-	if len(expiredIDs) > 0 {
-		s.jobsMu.Lock()
-		s.jobCond.Signal()
-		s.jobsMu.Unlock()
+	if requeued := len(expiredIDs) - len(dead); requeued > 0 {
+		s.notify(requeued)
 	}
 
 	return expiredIDs
@@ -719,6 +782,8 @@ func main() {
 		Addr:    ":8080",
 		Handler: nil,
 	}
+	// Without this, idle long polls outlast the shutdown deadline below.
+	server.RegisterOnShutdown(srv.Stop)
 
 	go func() {
 		log.Println("Listening on port 8080")

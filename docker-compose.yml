@@ -25,6 +25,7 @@ services:
     # NOTICE: environment and ports are aligned with build, not inside it!
     environment:
       DB_DSN: "postgres://aegis_user:aegis_password@postgres:5432/aegisDB?sslmode=disable"
+      AUTH_TOKEN: "${AUTH_TOKEN:-local-dev-token}"
     ports:
       - "8080:8080"
     depends_on:
@@ -39,6 +40,7 @@ services:
         APP_NAME: worker
     environment:
       BROKER_URL: "http://broker:8080"
+      AUTH_TOKEN: "${AUTH_TOKEN:-local-dev-token}"
     depends_on:
       - broker
 
