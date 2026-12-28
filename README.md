@@ -20,19 +20,33 @@ they are; `docs/LEARNINGS.md` is the development log.
 
 ## The queue
 
-- **Leases.** A worker borrows a job for 30 seconds. If it dies, a sweeper puts the job back.
+- **Leases.** A worker borrows a job for 30 seconds. If it dies, a sweeper puts the job back and
+  counts it as an attempt, so a job that keeps crashing its worker ends up `DEAD`.
 - **Fencing tokens.** Every lease gets a new `lease_id`; `/ack` and `/fail` with an old one get `409`.
 - **Row locks.** `/poll` and the sweeper use `FOR UPDATE SKIP LOCKED`, so workers never wait on each
   other's rows or receive the same job.
-- **Idempotent enqueue.** An `Idempotency-Key` header makes a retried request return the first job.
+- **Idempotent enqueue.** An `Idempotency-Key` header makes a retried request return the first job. A
+  duplicate sent while the first is still running gets `409`; a failed request frees its key.
 - **Retries and dead letters.** `/fail` backs off exponentially with full jitter, then marks the job `DEAD`.
-- **Long polling.** `/poll` waits up to 30 seconds for work.
+- **Long polling.** `/poll` waits up to 30 seconds for work, wakes when a job arrives or a retry comes
+  due, and gives up if the client disconnects or the broker is shutting down.
 
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /enqueue`, `/poll`, `/ack`, `/fail` | Job lifecycle (bearer token) |
 | `GET /jobs`, `/dead` | Inspection (bearer token) |
 | `GET /health`, `/metrics` | Health check and Prometheus metrics (open) |
+
+A job moves through these states:
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: /enqueue
+    QUEUED --> LEASED: /poll (new lease_id)
+    LEASED --> DONE: /ack
+    LEASED --> QUEUED: /fail (backoff) or lease expired
+    LEASED --> DEAD: /fail or expiry on the last attempt
+```
 
 ## The incident agent
 
@@ -57,6 +71,8 @@ The model is not trusted on its own:
 - Nothing rolls back automatically. A person runs the command.
 - A message is posted even when the lookup or the model call fails. Only the code can write the
   command block; model and commit text is stripped of formatting that could fake one.
+- The webhook URL is read from SSM at run time and is never logged. A failed post is logged and not
+  retried, so the same message cannot arrive twice.
 
 In a small comparison (3 runs each, from a laptop), Claude Haiku 4.5 found a planted bug but also
 suspected a harmless diff every time; Sonnet 4.6 was correct on both, 6 out of 6.
@@ -68,6 +84,21 @@ Two Terraform environments share the modules in `infra/modules/`.
 **Cost tier** (`infra/environments/cost/`, applied): Fargate tasks in a public subnet with no load
 balancer or NAT gateway, RDS in private subnets reachable only from the tasks' security group, and
 ECS Service Connect between worker and broker. Applied for a session, then destroyed.
+
+```mermaid
+graph LR
+    CLIENT[Client] -->|8080, bearer token| BROKER
+    subgraph public[Public subnet]
+        BROKER[Broker task]
+        WORKER[Worker tasks]
+    end
+    subgraph private[Private subnets]
+        RDS[(Postgres on RDS)]
+    end
+    WORKER -->|Service Connect| BROKER
+    BROKER -->|5432| RDS
+    BROKER -->|logs| CW[CloudWatch]
+```
 
 **Production tier** (`infra/environments/prod/`, plan only): private subnets, ALB, VPC endpoints and
 Multi-AZ RDS.
@@ -98,6 +129,9 @@ export AUTH_TOKEN=local-dev-token
 go run ./cmd/worker
 ```
 
+Or run the whole stack, including Prometheus and Grafana, with `docker compose up --build`
+(`AUTH_TOKEN` defaults to `local-dev-token`).
+
 Tests:
 
 ```bash
@@ -110,13 +144,16 @@ cd lambda/incident_agent && python3 -m unittest
 
 ## Known limitations
 
-- A job whose worker keeps dying is re-queued forever; lease expiry does not count as an attempt.
-- A request that fails after claiming an idempotency key leaves the key stuck, so retries get `409`.
-- A long-polling worker can miss a wake-up and sit idle until its 30-second timeout.
-- `docker compose up` for the full stack does not set `AUTH_TOKEN`, so broker and worker exit.
+- Wake-ups and retry timers live in one broker's memory. A second broker would not be woken and would
+  notice new work only when a poll times out.
 - The alarm ignores periods with fewer than 20 attempts, so a dead broker or very slow jobs look healthy.
 - The agent looks back at most 3 deploys, and its prompt hardcodes the 30-second lease.
 - Database password and API token are plain environment variables in the ECS task definitions.
+- If the Slack post fails, the only trace is the Lambda log. Nothing alerts on that.
+- Anyone who gets the webhook URL can post a look-alike alert, so read a command before running it.
+- The rollback command has not been run against a real bad deploy. It must be run from the machine
+  that holds the Terraform state, and it does not change git or `terraform.tfvars`, so a later
+  `apply` can bring the bad version back.
 
 ## Repository structure
 

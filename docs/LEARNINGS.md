@@ -549,29 +549,63 @@ Infrastructure as code is just as unforgiving as application logic. Moving from 
 - Haiku 4.5 blamed a harmless diff twice in AWS and suggested a rollback, with reasons starting "if".
 - Comparing only the last deploy would miss a bug that stays quiet until load rises.
 
-# Corrections and Open Bugs
+## Day 16 — Telling a human
 
-Found by re-reading `cmd/broker/main.go` on 2026-12-27. None has been reproduced with a test yet.
+### Concepts Learned
 
-1. **Lost wake-up is still possible.** Day 10 says the lock around `Signal()` prevents it. `/poll` runs
-   its query *without* the lock, so a signal sent between the empty result and `Wait()` is lost.
-2. **The poll deadline uses `Signal()`**, which may wake a different waiter. `Broadcast()` semantics differ.
-3. **The sweeper signals once**, however many jobs it re-queued, and `/fail` never signals.
-4. **Lease expiry does not increment `attempts`**, so a job that kills its worker never reaches `DEAD`.
-5. **The idempotency claim is its own statement**, outside the job transaction. A bad body or a crash
-   after it leaves the key `PENDING` forever.
-6. **`/poll` ignores client disconnects** and can lease a job to a worker that has gone.
-7. **Shutdown gives 5 seconds but `/poll` blocks for 30**, so a deploy with idle workers ends in
-   `log.Fatalf`.
-8. **`docker-compose.yml` has no `AUTH_TOKEN`**, so the full local stack has not started since Day 11.
+- **Incoming webhook:** a secret URL that accepts an HTTP POST and puts it in one Slack channel. Send
+  only, but whoever holds it can post a fake alert that looks like the real agent.
+- A secret needs three separate things: its **name** (environment variable), **permission** (IAM) and
+  **code that asks for it** (SSM `get_parameter`). A missing permission does not fail `apply`; it fails
+  during the incident.
+- **Report failures too.** Silence looks like "all fine". With several early exits, move the work into
+  a function and send once from the caller.
+- Never let an async Lambda raise here: the retry repeats the model call and can post twice.
+- Model and commit text is untrusted input to the message. Only code writes the command.
+- **`terraform apply` reconciles everything it manages**, not just what you meant to change.
+  `ignore_changes` hands one attribute to something else.
+- Test the smallest piece that changed: invoke the Lambda, then force the alarm, then a full drill.
+
+### What Went Wrong on the Way
+
+- The first rollback command would have reset the worker count to 0. No jobs means no data, so the
+  alarm would have gone quiet and looked like a successful rollback.
+
+# Corrections
+
+Found by re-reading `cmd/broker/main.go` on 2026-12-27. All fixed on 2026-12-28, each after a test that
+reproduced it (`cmd/broker/broker_bugs_test.go`).
+
+1. **A new job could be missed.** `/poll` queried without the lock, so a signal sent between the empty
+   result and `Wait()` was lost. Holding the lock only around `Signal()` was not enough. Fix: a
+   generation counter, read before the query; sleep only while it has not moved.
+2. **The poll deadline used `Signal()`**, which could wake a different waiter. It now broadcasts.
+3. **The sweeper signaled once** however many jobs it re-queued, and nothing woke a poller when a
+   retry came due. Fix: one signal per job, and a timer for the backoff.
+4. **Lease expiry did not count as an attempt**, so a job that killed its worker never reached `DEAD`.
+   It may punish a healthy job for a bad worker, but the broker cannot tell which was at fault, the
+   job gets 3 tries, and `DEAD` jobs are kept for inspection.
+5. **The idempotency claim was its own statement**, so a failed request left the key `PENDING`
+   forever. The in-memory version had cleaned it up; the move to SQL lost that. Fix: claim with a
+   transaction-scoped advisory lock and save the key with the job.
+6. **`/poll` ignored client disconnects** and could lease a job to a worker that had gone.
+7. **Shutdown allowed 5 seconds while `/poll` blocked for 30.** Shutdown now releases the pollers.
+8. **`docker-compose.yml` had no `AUTH_TOKEN`**, so the full local stack did not start.
+
+Two of these (3 and 5) were things that worked before and were lost in a rewrite. No test covered them.
 
 # Self-Test (answer without looking)
 
 1. A worker stalls for 40 seconds, then acks. Walk through every check that runs.
 2. Why `SKIP LOCKED` in `/poll` but plain `FOR UPDATE` in `/ack`?
-3. Why must the signal come after the commit, and why is that still not enough to avoid lost wake-ups?
+3. Why must the signal come after the commit, and why was that still not enough to avoid lost wake-ups?
 4. The alarm is green. Name two ways the system can be completely broken.
 5. Why does the agent read the image tag from ECS instead of asking GitHub for the latest commit?
 6. The model quotes a real line and gives a wrong reason. What happens?
 7. You deploy A, then B with a latent bug, then C. What does the agent compare, and what does a
    rollback to A cost you?
+8. The Slack message never arrives during an incident. Where do you look first, and what does each
+   finding tell you?
+9. Why can a rollback command that only changes the image still stop every worker?
+10. Why an advisory lock instead of committing a `PENDING` row? What does each do if the broker crashes?
+11. A healthy job's worker is killed three times. What happens to the job, and is that acceptable?
