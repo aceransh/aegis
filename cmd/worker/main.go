@@ -26,6 +26,31 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
+// What a job may cost. Kept together: the timeout only makes sense next to the time a
+// job actually takes, and it must stay under the broker's 30s lease.
+const (
+	jobDuration     = 3 * time.Second // simulated work
+	jobTimeout      = 10 * time.Second
+	maxPayloadBytes = 64 * 1024
+)
+
+// process runs one job. An error means it failed and is reported with /fail.
+func process(payload string) error {
+	if len(payload) > maxPayloadBytes {
+		return fmt.Errorf("payload is %d bytes, limit is %d", len(payload), maxPayloadBytes)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), jobTimeout)
+	defer cancel()
+
+	select {
+	case <-time.After(jobDuration):
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("job timed out after %s: %w", jobTimeout, ctx.Err())
+	}
+}
+
 func pollForJob(ctx context.Context, client *http.Client, workerID string) (*models.Job, error) {
 	reqBody := models.PollRequest{WorkerID: workerID}
 	jsonBytes, err := json.Marshal(reqBody)
@@ -165,10 +190,16 @@ func main() {
 		}
 
 		log.Printf("Acquired Job ID: %s | Executing payload: %s", job.ID, job.Payload)
-		time.Sleep(3 * time.Second) //sim worker doing task
+		// 3. We use context.Background() for the job, the ACK and the FAIL.
+		// WHY? Because if the user hits Ctrl+C while the worker is doing a job, we DO NOT want to cancel any of them!
+		if err := process(job.Payload); err != nil {
+			log.Printf("Job ID: %s failed: %v", job.ID, err)
+			if err := failJob(context.Background(), client, workerID, job.ID, job.LeaseID); err != nil {
+				log.Printf("Critical: Failed to report failure of Job ID: %s | Error: %v", job.ID, err)
+			}
+			continue
+		}
 
-		// 3. We use context.Background() for the ACK.
-		// WHY? Because if the user hits Ctrl+C while the worker is doing a job, we DO NOT want to cancel the ACK request!
 		err = ackJob(context.Background(), client, workerID, job.ID, job.LeaseID)
 		if err != nil {
 			log.Printf("Critical: Failed to ack Job ID: %s | Error: %v", job.ID, err)

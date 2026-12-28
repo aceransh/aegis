@@ -2,6 +2,7 @@
 
 BROKER_URL="${BROKER_URL:-http://localhost:8080}"
 URL="$BROKER_URL/enqueue"
+PAYLOAD="${PAYLOAD:-spam}" # plain text, no quotes or backslashes
 
 if [[ -z "$AUTH_TOKEN" ]]; then
     echo "[enqueue_spam] AUTH_TOKEN must be set" >&2
@@ -12,7 +13,7 @@ while true; do
     curl -s -X POST "$URL" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer $AUTH_TOKEN" \
-    -d '{"payload":"spam"}' > /dev/null
+    -d "{\"payload\":\"$PAYLOAD\"}" > /dev/null
 
   echo "[enqueue_spam] job submitted"
   sleep 0.2
