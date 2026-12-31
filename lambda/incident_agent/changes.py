@@ -16,6 +16,22 @@ MAX_DEPLOYS = 3
 MAX_PATCH_CHARS = 20_000  # bounds what will later be sent to the model
 
 
+def priority(filename):
+    """Order for spending the patch budget, lowest first.
+
+    0 runs in the broker or worker, 2 never does, 1 is anything else, so a file
+    nobody thought about isn't buried behind the docs.
+    """
+    never_runs = (
+        filename.endswith(("_test.go", ".md"))
+        or filename.startswith(("docs/", "lambda/", "scripts/", "internal/testutil/"))
+        or filename == "docker-compose.yml"  # local runs only
+    )
+    if never_runs:  # checked first: cmd/broker/broker_test.go is also under cmd/
+        return 2
+    return 0 if filename.startswith(("cmd/", "internal/")) else 1
+
+
 def image_tag(ecs, task_definition):
     response = ecs.describe_task_definition(taskDefinition=task_definition)
     image = response["taskDefinition"]["containerDefinitions"][0]["image"]
@@ -95,7 +111,7 @@ def find_changes(ecs, get_token, cluster, service, repo, remaining_seconds, fetc
             break
 
         files = []
-        for item in compare.get("files", []):
+        for item in sorted(compare.get("files", []), key=lambda f: priority(f["filename"])):
             full = item.get("patch", "")
             patch = full[:budget]
             budget -= len(patch)

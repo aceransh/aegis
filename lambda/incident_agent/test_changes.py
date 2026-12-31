@@ -76,6 +76,29 @@ class FindChangesTest(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             run(HISTORY, running=5, broken={"ccccccc"})
 
+    def test_large_docs_and_tests_do_not_crowd_out_the_running_code(self):
+        files = [  # GitHub's order: alphabetical
+            {"filename": "README.md", "patch": "r" * 13_000},
+            {"filename": "cmd/broker/broker_test.go", "patch": "t" * 8_000},
+            {"filename": "cmd/broker/main.go", "patch": "m" * 10_000},
+            {"filename": "go.mod", "patch": "g" * 100},
+            {"filename": "internal/db/schema.sql", "patch": "s" * 100},
+        ]
+
+        def fetch(*args):
+            return {"status": "ahead", "commits": [], "files": files}
+
+        ecs = FakeECS({1: "aaaaaaa", 2: "bbbbbbb"}, running=2)
+        result = find_changes(ecs, lambda: "token", "cost", "worker", "o/r", lambda: 60, fetch=fetch)
+
+        shown = result["deploys"][0]["files"]
+        self.assertEqual(
+            [f["filename"] for f in shown],
+            ["cmd/broker/main.go", "internal/db/schema.sql", "go.mod",
+             "README.md", "cmd/broker/broker_test.go"],
+        )
+        self.assertEqual([f["complete"] for f in shown], [True, True, True, False, False])
+
 
 if __name__ == "__main__":
     unittest.main()
