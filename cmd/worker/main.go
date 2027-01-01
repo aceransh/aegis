@@ -30,7 +30,7 @@ func getEnv(key, fallback string) string {
 // job actually takes, and it must stay under the broker's 30s lease.
 const (
 	jobDuration     = 3 * time.Second // simulated work
-	jobTimeout      = 1 * time.Second
+	jobTimeout      = 10 * time.Second
 	maxPayloadBytes = 64 * 1024
 )
 
