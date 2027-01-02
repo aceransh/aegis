@@ -15,6 +15,7 @@ they are; `docs/LEARNINGS.md` is the development log.
 | AWS production tier | Written, passes `validate` and `plan`, never applied |
 | Alarm, incident agent and Slack post | Verified in AWS |
 | End-to-end fire drill | Passed on 2026-12-31 (below) |
+| CI (GitHub Actions) | Go tests with the race detector, agent tests, Terraform checks; no deploys |
 
 ## The queue
 
@@ -88,12 +89,28 @@ Both runs used the deployed cost tier.
 
 Running that command restored successful jobs with the workers still scaled up.
 
+Timings of the bad deploy, from the worker and agent logs, the alarm history and the task
+definitions (US Eastern time, one run):
+
+| Time | Event | Since the line above |
+| --- | --- | --- |
+| 18:55:41 | First job times out | |
+| 18:57:57 | Alarm fires | 2 min 16 s |
+| 18:58:02 | Slack message posted | 5 s |
+| 18:59:48 | Rollback registered in ECS, after a person read the message and ran the command | 1 min 46 s |
+| 19:00:35 | First job succeeds again | 47 s |
+| 19:01:37 | Last job fails, as the old tasks finish draining | 1 min 2 s |
+| 19:04:57 | Alarm returns to OK | 3 min 20 s |
+
+Jobs were failing for just under 6 minutes. The longest waits were the alarm's evaluation window
+and the human, not the model.
+
 The first run also found a bug in the agent: a README and a test file had used the whole diff budget,
 so the model gave its answer without seeing the broker or worker code. Files are now ordered by
 whether they run in the service.
 
-The repository's own worker tests fail on the planted bug. Nothing runs them automatically, which is
-what let it ship.
+The repository's own worker tests fail on the planted bug. Nothing ran them automatically at the time,
+which is what let it ship. CI now runs them on every push.
 
 ### What it can and can't catch
 
@@ -214,7 +231,8 @@ cd lambda/incident_agent && python3 -m unittest
 - The message lists every commit between the two tags, including ones that only changed code outside
   the images.
 - The "part of the diff was too big" note also appears when only docs or tests were cut.
-- There is no CI.
+- CI only tests and validates. It does not build or deploy, and nothing stops a local deploy of a
+  commit that failed it.
 
 ## Repository structure
 
