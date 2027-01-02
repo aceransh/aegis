@@ -15,7 +15,7 @@ they are; `docs/LEARNINGS.md` is the development log.
 | AWS production tier | Written, passes `validate` and `plan`, never applied |
 | Alarm, incident agent and Slack post | Verified in AWS |
 | End-to-end fire drill | Passed on 2026-12-31 (below) |
-| CI (GitHub Actions) | Go tests with the race detector, agent tests, Terraform checks; no deploys |
+| CI (GitHub Actions) | Tests and Terraform checks, then builds images on `main`; no deploys |
 
 ## The queue
 
@@ -175,11 +175,19 @@ The listener is plain HTTP because TLS needs a domain. Because it has never been
 the only check it has had, and `plan` cannot show that two tasks are able to reach each other.
 
 Images are tagged with the commit SHA in an immutable ECR repository, so the running tag always
-identifies the running code:
+identifies the running code. CI builds and pushes them: on `main`, only after the Go, Python and
+Terraform jobs all pass. GitHub holds no AWS key. The job gets a short-lived role that can only push to
+those two repositories, and AWS grants it only to jobs from `main` of this repository.
+
+Setting that up takes one apply and one repository variable (`AWS_ROLE_ARN`, set to the
+`ci_role_arn` output). Until the variable exists, CI skips the image job.
 
 ```bash
-./scripts/push_images.sh   # refuses uncommitted or unpushed code
+terraform apply -target=aws_iam_role_policy.ci -var image_tag=unused   # in environments/cost
 ```
+
+`scripts/push_images.sh` still builds from a laptop. It skips the tests, so it is the manual override,
+used in the fire drill to ship the planted bug. It refuses uncommitted or unpushed code.
 
 Then set `image_tag` in the environment's `terraform.tfvars` and apply. `-var image_tag=<sha>` deploys
 another build for one apply without changing the file.
@@ -231,8 +239,8 @@ cd lambda/incident_agent && python3 -m unittest
 - The message lists every commit between the two tags, including ones that only changed code outside
   the images.
 - The "part of the diff was too big" note also appears when only docs or tests were cut.
-- CI only tests and validates. It does not build or deploy, and nothing stops a local deploy of a
-  commit that failed it.
+- CI does not deploy. A person still runs `terraform apply`, and someone with AWS access can bypass the
+  tests with `push_images.sh`.
 
 ## Repository structure
 

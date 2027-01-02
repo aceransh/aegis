@@ -3,6 +3,9 @@
 # commit SHA. A tag must mean exactly one build of exactly one commit, because the
 # incident agent uses it to work out which code is running and what to roll back to.
 #
+# CI normally does this (.github/workflows/ci.yml), and only after the tests pass. This
+# script skips the tests: it is the manual override, e.g. to ship a planted bug in a drill.
+#
 # Usage: ./scripts/push_images.sh
 set -euo pipefail
 

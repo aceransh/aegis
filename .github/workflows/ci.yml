@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch: # the "Run workflow" button
 
 permissions:
   contents: read
@@ -67,3 +68,36 @@ jobs:
       # -backend=false and no credentials: this checks the code, it never plans or applies.
       - run: terraform -chdir=infra/environments/${{ matrix.environment }} init -backend=false -input=false
       - run: terraform -chdir=infra/environments/${{ matrix.environment }} validate
+
+  images:
+    # Runs only if every job above passed, so code that fails a check never becomes an image.
+    needs: [go, agent, terraform]
+    # AWS_ROLE_ARN is a repository variable; until it is set this job is skipped.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # lets the job ask GitHub for the token AWS checks
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      # Same tag rule as scripts/push_images.sh: the commit SHA, never overwritten.
+      - name: Build and push
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          TAG="$(git rev-parse --short HEAD)"
+          for app in broker worker; do
+            if aws ecr describe-images --repository-name "$app" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+              echo "${app}:${TAG} is already in ECR, skipping."
+              continue
+            fi
+            docker build --build-arg APP_NAME="$app" -t "${REGISTRY}/${app}:${TAG}" .
+            docker push "${REGISTRY}/${app}:${TAG}"
+          done
+          echo "Image tag: ${TAG}" >> "$GITHUB_STEP_SUMMARY"
