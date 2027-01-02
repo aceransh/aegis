@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    services:
+      # Same image and credentials as docker-compose.yml, which internal/testutil expects.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: aegis_user
+          POSTGRES_PASSWORD: aegis_password
+          POSTGRES_DB: aegisDB
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aegis_user -d aegisDB"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: test -z "$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
+      - run: go vet ./...
+      - run: go build ./...
+      - name: Create the tables
+        run: psql "postgres://aegis_user:aegis_password@localhost:5432/aegisDB" -v ON_ERROR_STOP=1 -f internal/db/schema.sql
+      # -p 1: test packages share one database, so they must not run at the same time.
+      - run: go test -race -count=1 -p 1 ./...
+
+  agent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lambda/incident_agent
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13" # the Lambda runtime
+      - run: python -m unittest -v
+
+  terraform:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [cost, prod]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.12.2"
+      - run: terraform fmt -check -recursive infra
+      # -backend=false and no credentials: this checks the code, it never plans or applies.
+      - run: terraform -chdir=infra/environments/${{ matrix.environment }} init -backend=false -input=false
+      - run: terraform -chdir=infra/environments/${{ matrix.environment }} validate
