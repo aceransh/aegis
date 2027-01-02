@@ -109,3 +109,21 @@ resource "aws_vpc_security_group_ingress_rule" "rds_from_compute" {
   to_port                      = 5432
   ip_protocol                  = "tcp"
 }
+
+# Workers reach the broker over Service Connect, task to task, not through the ALB.
+# Both tasks use this group, so it needs to allow traffic to and from itself.
+resource "aws_vpc_security_group_ingress_rule" "compute_from_compute" {
+  security_group_id            = aws_security_group.compute.id
+  referenced_security_group_id = aws_security_group.compute.id
+  from_port                    = 8080
+  to_port                      = 8080
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_egress_rule" "compute_to_compute" {
+  security_group_id            = aws_security_group.compute.id
+  referenced_security_group_id = aws_security_group.compute.id
+  from_port                    = 8080
+  to_port                      = 8080
+  ip_protocol                  = "tcp"
+}

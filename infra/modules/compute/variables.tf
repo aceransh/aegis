@@ -77,3 +77,16 @@ variable "alarm_min_attempts" {
     error_message = "alarm_min_attempts must be at least 1, otherwise the error rate can divide by zero."
   }
 }
+
+# Task definition families are account-wide, and the incident agent walks back through a
+# family's revisions to find deploy history. Two environments sharing a family would mix
+# their histories. Empty keeps the original names.
+variable "task_family_prefix" {
+  type    = string
+  default = ""
+}
+
+variable "worker_desired_count" {
+  type    = number
+  default = 0
+}

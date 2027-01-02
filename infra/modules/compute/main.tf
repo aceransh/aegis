@@ -143,7 +143,7 @@ resource "aws_iam_role_policy_attachment" "main" {
 }
 
 resource "aws_ecs_task_definition" "broker" {
-  family                   = "broker"
+  family                   = "${var.task_family_prefix}broker"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = "256"
@@ -190,7 +190,7 @@ resource "aws_ecs_task_definition" "broker" {
 }
 
 resource "aws_ecs_task_definition" "worker" {
-  family                   = "worker"
+  family                   = "${var.task_family_prefix}worker"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = "256"
@@ -268,7 +268,7 @@ resource "aws_ecs_service" "worker" {
   name            = "worker"
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.worker.arn
-  desired_count   = 0 # starting value only, see lifecycle below
+  desired_count   = var.worker_desired_count # starting value only, see lifecycle below
   depends_on      = [aws_iam_role_policy_attachment.main]
   launch_type     = "FARGATE"
 
