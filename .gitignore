@@ -40,6 +40,7 @@ docs/PLAN.md
 .terraform/
 *.tfstate
 *.tfstate.backup
+*.tfstate.*
 crash.log.*
 *.tfvars
 *.tfvars.json
