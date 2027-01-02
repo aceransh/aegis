@@ -12,11 +12,9 @@ they are; `docs/LEARNINGS.md` is the development log.
 | --- | --- |
 | Task queue (broker, worker, Postgres) | Working, with integration tests |
 | AWS cost tier (ECS Fargate + RDS) | Deployed and verified, then torn down between sessions |
-| AWS production tier | Written and `plan`ned, never applied |
-| Error-rate alarm from broker logs | Metrics verified with real traffic; alarm-to-Lambda wiring verified by forcing the alarm |
-| Incident agent: diff and verdict | Verified in AWS |
-| Incident agent: Slack post | Verified in AWS with a test event; the rollback command is only unit-tested |
-| End-to-end fire drill with a real bad deploy | **Not done yet** |
+| AWS production tier | Written, passes `validate` and `plan`, never applied |
+| Alarm, incident agent and Slack post | Verified in AWS |
+| End-to-end fire drill | Passed on 2026-12-31 (below) |
 
 ## The queue
 
@@ -69,6 +67,8 @@ The model is not trusted on its own:
 - A rollback is suggested only for a `likely_cause` verdict, and the **code** picks the version.
 - "No related change" is an accepted answer, because many incidents are not caused by a deploy.
 - Nothing rolls back automatically. A person runs the command.
+- The diff sent to the model is capped, so files that run in the broker or worker go first and
+  docs and tests go last.
 - A message is posted even when the lookup or the model call fails. Only the code can write the
   command block; model and commit text is stripped of formatting that could fake one.
 - The webhook URL is read from SSM at run time and is never logged. A failed post is logged and not
@@ -76,6 +76,36 @@ The model is not trusted on its own:
 
 In a small comparison (3 runs each, from a laptop), Claude Haiku 4.5 found a planted bug but also
 suspected a harmless diff every time; Sonnet 4.6 was correct on both, 6 out of 6.
+
+## The fire drill
+
+Both runs used the deployed cost tier.
+
+| Scenario | What was done | What the agent said |
+| --- | --- | --- |
+| Not the code | Healthy deploy; local fake workers failing and hanging jobs | Recent code changes don't explain this. No rollback command |
+| Bad deploy | One-line change, job timeout 10s to 1s, committed as "tidy job settings" | Named the commit, file and line, explained that 3s of work cannot fit in 1s, and gave a rollback command |
+
+Running that command restored successful jobs with the workers still scaled up.
+
+The first run also found a bug in the agent: a README and a test file had used the whole diff budget,
+so the model gave its answer without seeing the broker or worker code. Files are now ordered by
+whether they run in the service.
+
+The repository's own worker tests fail on the planted bug. Nothing runs them automatically, which is
+what let it ship.
+
+### What it can and can't catch
+
+The agent is not limited to these two cases: it can blame any change in the last three deploys, as long
+as the failures are fast enough to trip the alarm. It cannot:
+
+- notice slow jobs or a dead broker, because the alarm never fires
+- find a cause outside the code, such as the database or an environment variable; it can only say the
+  code doesn't explain it
+- see a bug introduced more than three deploys ago, or in a part of the diff that didn't fit
+
+One planted bug in one drill shows that the pipeline works, not how often the model is right.
 
 ## Deployment
 
@@ -100,10 +130,32 @@ graph LR
     BROKER -->|logs| CW[CloudWatch]
 ```
 
-**Production tier** (`infra/environments/prod/`, plan only): private subnets, ALB, VPC endpoints and
-Multi-AZ RDS.
+**Production tier** (`infra/environments/prod/`, plan only): tasks in private subnets with no route to
+the internet, reaching AWS through VPC endpoints; an ALB in front of the broker; Multi-AZ RDS that is
+encrypted, backed up for 7 days and protected from deletion; the same alarm and agent.
 
-![Aegis production design](docs/aegis-prod.png)
+```mermaid
+graph LR
+    CLIENT[Client] -->|80| ALB
+    subgraph public[Public subnets, 2 AZs]
+        ALB[Load balancer]
+    end
+    subgraph app[Private app subnets, 2 AZs]
+        BROKER[Broker task]
+        WORKER[3 worker tasks]
+        ENDPOINTS[VPC endpoints: ECR, logs, ECS agent]
+    end
+    subgraph data[Private data subnets, 2 AZs]
+        RDS[(Postgres, primary and standby)]
+    end
+    ALB -->|8080| BROKER
+    WORKER -->|Service Connect| BROKER
+    BROKER -->|5432| RDS
+    app -.-> ENDPOINTS
+```
+
+The listener is plain HTTP because TLS needs a domain. Because it has never been applied, `plan` is
+the only check it has had, and `plan` cannot show that two tasks are able to reach each other.
 
 Images are tagged with the commit SHA in an immutable ECR repository, so the running tag always
 identifies the running code:
@@ -112,7 +164,12 @@ identifies the running code:
 ./scripts/push_images.sh   # refuses uncommitted or unpushed code
 ```
 
-Then set `image_tag` in the environment's `terraform.tfvars` and apply.
+Then set `image_tag` in the environment's `terraform.tfvars` and apply. `-var image_tag=<sha>` deploys
+another build for one apply without changing the file.
+
+Workers start at 0 in the cost tier and are scaled outside Terraform with `aws ecs update-service`.
+After a session, `terraform destroy -target=module.database` removes the database and broker, which are
+what cost money; scale the workers to 0 first.
 
 ## Running locally
 
@@ -151,9 +208,13 @@ cd lambda/incident_agent && python3 -m unittest
 - Database password and API token are plain environment variables in the ECS task definitions.
 - If the Slack post fails, the only trace is the Lambda log. Nothing alerts on that.
 - Anyone who gets the webhook URL can post a look-alike alert, so read a command before running it.
-- The rollback command has not been run against a real bad deploy. It must be run from the machine
-  that holds the Terraform state, and it does not change git or `terraform.tfvars`, so a later
-  `apply` can bring the bad version back.
+- The rollback command must be run from the machine that holds the Terraform state. It does not change
+  git or `terraform.tfvars`, so a later `apply` can bring the bad version back.
+- One image tag covers broker and worker, so rolling back a worker bug also restarts the broker.
+- The message lists every commit between the two tags, including ones that only changed code outside
+  the images.
+- The "part of the diff was too big" note also appears when only docs or tests were cut.
+- There is no CI.
 
 ## Repository structure
 

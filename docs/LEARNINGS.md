@@ -141,7 +141,7 @@ Retries must be **controlled**, not automatic. Backoff and DLQs are not optimiza
 
 - Idempotent job creation using the `Idempotency-Key` request header
 - Mapping from idempotency key → job ID to deduplicate retries
-- Atomic reservation of idempotency keys using a `"PENDING"` marker
+- Atomic reservation of idempotency keys using a `"PENDING"` marker (replaced later: see Corrections #5)
 - `409 Conflict` response when a duplicate request arrives while the original is still in progress
 - Safe cleanup of `"PENDING"` state on request failure
 - Retried requests return the original `job_id` without creating new jobs
@@ -287,7 +287,7 @@ rather than relying on mock-based tests.
 
 #### Broker Restart Semantics
 
-- The broker uses an in-memory job store
+- The broker uses an in-memory job store (true until Day 8 moved state to Postgres)
 - Restarting the broker **intentionally resets all state**
 - This was explicitly tested by:
   - enqueueing jobs
@@ -402,7 +402,7 @@ Infrastructure as code is just as unforgiving as application logic. Moving from 
 - **The "Thundering Herd" Problem:** Learned how concurrent workers querying a database simultaneously can all grab the same job if not properly managed.
 - **Row-Level Locking (`FOR UPDATE SKIP LOCKED`):** Used PostgreSQL's native locking mechanism to ensure that a `SELECT` query safely locks a row, allowing concurrent workers to gracefully skip over jobs that are currently being leased by others.
 - **Atomic Read-Modify-Write:** Leveraged the `RETURNING` clause in Postgres to execute an `UPDATE` and fetch the modified row's data in a single, atomic network call.
-- **The "Lost Wakeup" Problem:** Deep-dived into Go's `sync.Cond` mechanics. Discovered exactly why `Wait()` strictly requires holding a Mutex (to safely add the worker to the sleep queue without missing signals) and why wrapping `Signal()` in that same lock prevents microsecond race conditions between querying the database and falling asleep.
+- **The "Lost Wakeup" Problem:** Deep-dived into Go's `sync.Cond` mechanics. Discovered exactly why `Wait()` strictly requires holding a Mutex (to safely add the worker to the sleep queue without missing signals) and why wrapping `Signal()` in that same lock prevents microsecond race conditions between querying the database and falling asleep. (The last part was wrong: see Corrections #1.)
 - **Time Paradigms:** Differentiated between HTTP connection lifecycle management (Go's `time.Time` for deadlines/timeouts) and raw database timestamps (Unix Epoch integers for fast `BIGINT` comparisons).
 - **Error Handling with `switch`:** Refactored long `if / else if` error chains into clean `switch err` blocks to safely handle `sql.ErrNoRows` versus fatal database errors without redundant logic.
 
@@ -571,6 +571,31 @@ Infrastructure as code is just as unforgiving as application logic. Moving from 
 - The first rollback command would have reset the worker count to 0. No jobs means no data, so the
   alarm would have gone quiet and looked like a successful rollback.
 
+## Day 17 — The fire drill
+
+### Concepts Learned
+
+- Test the "not my fault" case too. An agent that always blames the newest deploy is worse than none.
+- **A limit on model input is a decision about what the model never sees.** Order by importance, not by
+  whatever order the source lists things in.
+- A verdict can be right for the wrong reason. Read why before counting it as a pass.
+- `-var` overrides a tfvars value for one apply, so the file can keep pointing at the last good build.
+- Two images, one tag variable: simple and always matching, but a rollback restarts both services.
+- A rolling deploy starts the new task before stopping the old one, so checks made during it are noisy.
+
+### What Went Wrong on the Way
+
+- A README and a test file filled the whole diff budget. The model cleared the deploy without seeing any
+  broker or worker code.
+- The worker tests fail on the planted bug, but nothing runs them automatically.
+- A Terraform state backup was committed to a public repo. The `.gitignore` pattern did not match its
+  numbered file name. State holds secrets in plain text, and removing a file does not remove it from
+  history, so rotating the secret is the real fix.
+- The production tier's security groups did not let workers reach the broker. `validate` and `plan`
+  passed anyway; it was found by reading the rules against each connection the system makes.
+- The production tier also lacked the `ecs-agent` endpoint Service Connect needs without internet access,
+  and shared a task definition family name with cost, which would have mixed their deploy histories.
+
 # Corrections
 
 Found by re-reading `cmd/broker/main.go` on 2026-12-27. All fixed on 2026-12-28, each after a test that
@@ -609,3 +634,7 @@ Two of these (3 and 5) were things that worked before and were lost in a rewrite
 9. Why can a rollback command that only changes the image still stop every worker?
 10. Why an advisory lock instead of committing a `PENDING` row? What does each do if the broker crashes?
 11. A healthy job's worker is killed three times. What happens to the job, and is that acceptable?
+12. The agent says the code doesn't explain an alarm. What would you check before believing it?
+13. A file holding a password is now in `.gitignore`, but it was committed last week. What now?
+14. `terraform plan` is clean. Name two kinds of mistake it can't catch.
+15. Why can't a rollback fix an alarm caused by a full database?
